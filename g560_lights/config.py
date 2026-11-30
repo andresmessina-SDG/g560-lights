@@ -25,6 +25,13 @@ def from_hex(text):
     return tuple(int(text[i : i + 2], 16) for i in (0, 2, 4))
 
 
+# What a profile stores: the lighting and the sound, not recent colors or other profiles.
+PROFILE_KEYS = ("effect", "colors", "zone_colors", "sync", "audio_blend", "brightness", "speed", "power")
+STARTUP_LOOKS = ("off", "rainbow", "custom")  # what the speakers show when they power on
+MAX_PROFILES = 24
+MAX_PROFILE_NAME = 24
+
+
 def _clamp(value, low, high, default):
     try:
         return max(low, min(high, int(value)))
@@ -50,6 +57,10 @@ class State:
     # Each effect remembers its own colors: effect id -> {"zone_colors", "second", "sync"}.
     # The live values for the current effect are zone_colors / colors / sync above.
     palettes: dict = field(default_factory=dict)
+    bass: float = 0.0  # dB of low-shelf boost, applied with the equalizer
+    profiles: dict = field(default_factory=dict)  # name -> snapshot()
+    startup: str = "rainbow"  # the look last saved to the speakers (one of STARTUP_LOOKS)
+    startup_name: str = ""  # for "custom": which effect was saved
 
     def copy(self):
         return dataclasses.replace(
@@ -57,7 +68,26 @@ class State:
             recent=list(self.recent), eq_gains=list(self.eq_gains),
             palettes={k: dict(v, zone_colors=list(v["zone_colors"])) for k, v in self.palettes.items()},
             eq_profiles={k: {"gains": list(v["gains"]), "preamp": v["preamp"]} for k, v in self.eq_profiles.items()},
+            profiles=dict(self.profiles),  # snapshots are replaced, never edited
         )
+
+    # -- profiles ---------------------------------------------------------
+    def snapshot(self):
+        """The current lighting and sound, as stored in a profile."""
+        data = self.to_dict()
+        out = {k: data[k] for k in PROFILE_KEYS}
+        out["eq"] = {k: data["eq"][k] for k in ("enabled", "gains", "preamp", "bass")}
+        return out
+
+    def save_profile(self, name):
+        self.profiles[name] = self.snapshot()
+
+    def apply_profile(self, name):
+        p = State.from_dict(self.profiles[name])
+        self.switch_effect(p.effect)  # keeps the colors of the effect being left
+        for attr in ("colors", "zone_colors", "sync", "audio_blend", "brightness", "speed", "power",
+                     "eq_enabled", "eq_gains", "eq_preamp", "bass"):
+            setattr(self, attr, getattr(p, attr))
 
     def _snapshot(self):
         return {"zone_colors": list(self.zone_colors), "second": self.colors[1], "sync": self.sync}
@@ -83,8 +113,11 @@ class State:
             "brightness": self.brightness,
             "speed": self.speed,
             "power": self.power,
+            "startup": self.startup,
+            "startup_name": self.startup_name,
             "recent": [to_hex(c) for c in self.recent],
-            "eq": {"enabled": self.eq_enabled, "gains": list(self.eq_gains), "preamp": self.eq_preamp,
+            "profiles": dict(self.profiles),
+            "eq": {"enabled": self.eq_enabled, "gains": list(self.eq_gains), "preamp": self.eq_preamp, "bass": self.bass,
                    "profiles": {k: {"gains": list(v["gains"]), "preamp": v["preamp"]} for k, v in self.eq_profiles.items()}},
             "palettes": self._palettes_for_save(),
         }
@@ -122,6 +155,10 @@ class State:
         s.power = bool(data.get("power", s.power))
         s.brightness = _clamp(data.get("brightness"), 1, 100, s.brightness)
         s.speed = _clamp(data.get("speed"), 1, 100, s.speed)
+        if data.get("startup") in STARTUP_LOOKS:
+            s.startup = data["startup"]
+            if isinstance(data.get("startup_name"), str):
+                s.startup_name = data["startup_name"][:40]
         try:
             s.recent = [from_hex(h) for h in data.get("recent", [])][:8]
         except (TypeError, ValueError):
@@ -139,6 +176,10 @@ class State:
                 s.eq_preamp = max(-12.0, min(12.0, float(eq_data.get("preamp", 0.0))))
             except (TypeError, ValueError):
                 pass
+            try:
+                s.bass = max(0.0, min(12.0, float(eq_data.get("bass", 0.0))))
+            except (TypeError, ValueError):
+                pass
             profiles = eq_data.get("profiles")
             if isinstance(profiles, dict):
                 for name, p in list(profiles.items())[:24]:
@@ -148,6 +189,12 @@ class State:
                             s.eq_profiles[name] = {"gains": gains, "preamp": max(-12.0, min(12.0, float(p.get("preamp", 0.0))))}
                     except (KeyError, TypeError, ValueError, AttributeError):
                         continue
+        stored = data.get("profiles")
+        if isinstance(stored, dict):
+            for name, p in list(stored.items())[:MAX_PROFILES]:
+                if isinstance(name, str) and name.strip() and len(name) <= MAX_PROFILE_NAME and isinstance(p, dict):
+                    # Round-trip through State so a hand-edited file cannot carry bad values.
+                    s.profiles[name] = cls.from_dict({k: v for k, v in p.items() if k != "profiles"}).snapshot()
         saved = data.get("palettes")
         if isinstance(saved, dict):
             for eid, p in saved.items():

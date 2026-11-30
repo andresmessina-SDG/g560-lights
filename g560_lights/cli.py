@@ -5,12 +5,12 @@ import sys
 from . import __version__, effects
 from .device import DeviceError, G560
 
-HELP = """G560 Lights %s: control the lights of Logitech G560 speakers
+HELP = """G560 Hub %s: lights and sound for Logitech G560 speakers
 
 Usage:
   g560-lights                          Open the app
   g560-lights --background             Start hidden and apply saved settings
-  g560-lights --tab lights|eq|settings    Open on that tab
+  g560-lights --tab lights|eq|profiles|settings   Open on that tab
   g560-lights solid RRGGBB             One steady color
   g560-lights breathe RRGGBB [rate [brightness]]
   g560-lights cycle [rate [brightness]]
@@ -70,10 +70,10 @@ def run_command(args):
 
 def eq_reset():
     """Get sound back no matter what state the equalizer is in."""
-    from .eq import EqError, PulseEq
+    from .eq import EqError, PipeWireEq
 
     try:
-        master, moved = PulseEq().reset_audio()
+        master, moved = PipeWireEq().reset_audio()
     except EqError as e:
         print("Error: %s" % e, file=sys.stderr)
         return 1
@@ -96,11 +96,16 @@ def main(argv=None):
     if args and args[0] == "eq-reset":
         return eq_reset()
 
+    rest = [a for a in args if a != "--background"]
+    if rest and not (len(rest) == 2 and rest[0] == "--tab" and rest[1] in ("lights", "eq", "profiles", "settings")):
+        print("Error: unknown option: %s (see g560-lights --help)" % " ".join(rest), file=sys.stderr)
+        return 2
+
     try:
         from .app import run
     except (ImportError, ValueError) as e:
         print("Error: the GTK 4 / libadwaita Python bindings are missing (%s).\n"
-              "Install: sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1" % e, file=sys.stderr)
+              "Install: sudo pacman -S python-gobject gtk4 libadwaita" % e, file=sys.stderr)
         return 1
     tab = None
     if "--tab" in args and args.index("--tab") + 1 < len(args):

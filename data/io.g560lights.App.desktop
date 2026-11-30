@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=G560 Lights
+Name=G560 Hub
 GenericName=Speaker lighting
-Comment=Control the lights of Logitech G560 speakers
+Comment=Lights and sound for Logitech G560 speakers
 Exec=g560-lights
 Icon=g560-lights
 Terminal=false

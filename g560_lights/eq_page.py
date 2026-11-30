@@ -1,6 +1,8 @@
 """The Equalizer tab."""
 
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import cairo
 from gi.repository import Adw, GLib, Gtk, Pango
@@ -65,7 +67,11 @@ class ResponseCurve(Gtk.DrawingArea):
 
         gains = eq.clamp_gains(self.page.state.eq_gains)
         freqs = [20 * (1000.0 ** (i / 120.0)) for i in range(121)]
-        db = eq.curve(gains, freqs)
+        # the bass boost is a low shelf around BASS_HZ, drawn approximately
+        def shelf(f, v):
+            return min(eq.MAX_DB, v + self.page.state.bass / (1 + (f / eq.BASS_HZ) ** 2))
+
+        db = [shelf(f, v) for f, v in zip(freqs, eq.curve(gains, freqs))]
         r, g, b = self._accent()
         alpha = 1.0 if self.page.state.eq_enabled else 0.35
 
@@ -85,13 +91,13 @@ class ResponseCurve(Gtk.DrawingArea):
         cr.stroke()
 
         for f, v in zip(eq.UI_BANDS, gains):
-            cr.arc(px(f), py(v), 3.5, 0, 2 * math.pi)
+            cr.arc(px(f), py(shelf(f, v)), 3.5, 0, 2 * math.pi)
             cr.set_source_rgba(1, 1, 1, 0.9 * alpha)
             cr.fill()
 
 
 class EqPage(Gtk.Box):
-    def __init__(self, state, on_change, on_reconnect=None):
+    def __init__(self, state, on_change, on_reconnect=None, audio=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         self.state = state
         self.on_change = on_change
@@ -129,6 +135,15 @@ class EqPage(Gtk.Box):
         self.notice_rev = Gtk.Revealer(child=self.notice_box)
         self.append(self.notice_rev)
 
+        self.audio = audio  # volume() / set_volume() / speaker_limit() / remove_cap(); None in dry-run
+        # The audio commands can be slow (or hang with the server), so they run off the interface thread.
+        self._volume_jobs = ThreadPoolExecutor(max_workers=1)
+        self._volume_lock = threading.Lock()
+        self._volume_wanted = None  # newest slider value not yet sent
+        self._volume_changes = 0  # lets a read that started before a change be ignored
+        self._volume_reading = False
+        self.append(self._build_levels())
+
         group = Adw.PreferencesGroup()
         self.row = Adw.ActionRow(title="Equalizer")
         self.switch = Gtk.Switch(valign=Gtk.Align.CENTER)
@@ -145,7 +160,8 @@ class EqPage(Gtk.Box):
         self.append(self._build_sliders())
 
         note = Gtk.Label(wrap=True, xalign=0, label=(
-            "Applies to everything played through the G560, and keeps working after you close this app. "
+            "The equalizer and bass boost apply to everything played through the G560, and keep working after you close "
+            "this app. "
             "Boosts lower the level automatically so loud peaks cannot distort; use Pre to bring it back up "
             "(raise it too far and loud music can distort)."))
         note.add_css_class("dim-label")
@@ -155,8 +171,122 @@ class EqPage(Gtk.Box):
         self._building = False
         self.refresh()
         self.connect("map", lambda *_: self.check_conflicts())
+        self._volume_poll = 0
+        self.connect("map", lambda *_: self._watch_volume(True))
+        self.connect("unmap", lambda *_: self._watch_volume(False))
 
     # ---- construction -----------------------------------------------------
+    def _build_levels(self):
+        group = Adw.PreferencesGroup()
+
+        def row(title, low, high, step, handler):
+            line = Adw.ActionRow(title=title)
+            scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, low, high, step)
+            scale.set_size_request(180, -1)
+            scale.set_valign(Gtk.Align.CENTER)
+            scale.set_draw_value(False)
+            value = Gtk.Label(width_chars=7, xalign=1)
+            value.add_css_class("dim-label")
+            scale.connect("value-changed", handler)
+            line.add_suffix(scale)
+            line.add_suffix(value)
+            group.add(line)
+            return line, scale, value
+
+        self.volume_row, self.volume, self.volume_value = row("Speaker volume", 0, 100, 1, self._on_volume)
+        self.volume_row.set_sensitive(False)
+        self.cap_btn = Gtk.Button(label="Remove cap", valign=Gtk.Align.CENTER, visible=False, tooltip_text=(
+            "Puts the speakers at 100% and lowers this slider to match, so the loudness stays the same."))
+        self.cap_btn.connect("clicked", self._on_remove_cap)
+        self.volume_row.add_suffix(self.cap_btn)
+        _, self.bass, self.bass_value = row("Bass boost", 0, eq.BASS_MAX_DB, 0.5, self._on_bass)
+        return group
+
+    def _watch_volume(self, on):
+        """While the page is visible, follow volume changes made elsewhere."""
+        if on and not self._volume_poll:
+            self.refresh_volume()
+            self._volume_poll = GLib.timeout_add_seconds(1, self.refresh_volume)
+        elif not on and self._volume_poll:
+            GLib.source_remove(self._volume_poll)
+            self._volume_poll = 0
+
+    def refresh_volume(self):
+        if not self.audio:
+            self._show_volume(None, None, self._volume_changes)
+        elif not self._volume_reading:
+            self._volume_reading = True
+            self._volume_jobs.submit(self._read_volume, self._volume_changes)
+        return True
+
+    def _read_volume(self, changes):
+        found = limit = None
+        try:
+            found, limit = self.audio.volume(), self.audio.speaker_limit()
+        finally:
+            GLib.idle_add(self._show_volume, found, limit, changes)
+
+    def _show_volume(self, found, limit, changes):
+        self._volume_reading = False
+        if changes != self._volume_changes:  # the slider moved meanwhile: this reading is stale
+            return False
+        self.volume_row.set_sensitive(found is not None)
+        self.cap_btn.set_visible(found is not None and limit is not None)
+        if found is None:
+            self.volume_row.set_subtitle("G560 audio output not found")
+            self.volume_value.set_label("")
+            return False
+        percent, muted = found
+        notes = ["Muted"] if muted else []
+        if limit is not None:
+            notes.append("The speakers' own level is %d%%, which caps this." % limit)
+        self.volume_row.set_subtitle(" ".join(notes))
+        was, self._building = self._building, True
+        self.volume.set_value(percent)
+        self._building = was
+        self.volume_value.set_label("%d%%" % percent)
+        return False
+
+    def _on_volume(self, scale):
+        if self._building or not self.audio:
+            return
+        percent = int(scale.get_value())
+        self.volume_value.set_label("%d%%" % percent)
+        with self._volume_lock:
+            self._volume_wanted = percent
+        self._volume_changes += 1
+        self._volume_jobs.submit(self._write_volume)
+
+    def _write_volume(self):
+        with self._volume_lock:  # a drag queues many jobs: only the newest value is sent
+            percent, self._volume_wanted = self._volume_wanted, None
+        if percent is None:
+            return
+        try:
+            self.audio.set_volume(percent)
+        except eq.EqError as e:
+            GLib.idle_add(lambda message=str(e): self.show_notice(message))
+
+    def _on_remove_cap(self, _button):
+        self._volume_changes += 1  # a reading already under way shows the old levels
+        self._volume_jobs.submit(self._remove_cap)
+
+    def _remove_cap(self):  # after any slider writes already queued
+        try:
+            self.audio.remove_cap()
+        except eq.EqError as e:
+            GLib.idle_add(lambda message=str(e): self.show_notice(message))
+        GLib.idle_add(lambda: self.refresh_volume() and False)
+
+    def _on_bass(self, scale):
+        if self._building:
+            return
+        self.state.bass = round(scale.get_value() * 2) / 2.0
+        self.bass_value.set_label("%s dB" % self._fmt(self.state.bass))
+        self._update_level()
+        self._enable_if_needed()
+        self._changed()
+
     def _build_presets(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         head = Gtk.Box(spacing=8)
@@ -168,11 +298,11 @@ class EqPage(Gtk.Box):
         self.custom_label.add_css_class("caption")
         head.append(self.custom_label)
         head.append(Gtk.Box(hexpand=True))
-        self.delete_btn = Gtk.Button(label="Delete profile")
+        self.delete_btn = Gtk.Button(label="Delete preset")
         self.delete_btn.add_css_class("flat")
         self.delete_btn.connect("clicked", lambda *_: self.delete_profile(self._active_profile))
         head.append(self.delete_btn)
-        self.save_btn = Gtk.MenuButton(label="Save as profile\u2026")
+        self.save_btn = Gtk.MenuButton(label="Save preset\u2026")
         self.save_btn.add_css_class("flat")
         self.save_btn.set_popover(self._build_save_popover())
         head.append(self.save_btn)
@@ -200,7 +330,7 @@ class EqPage(Gtk.Box):
         for side in ("top", "bottom", "start", "end"):
             getattr(inner, "set_margin_" + side)(10)
         row = Gtk.Box(spacing=8)
-        self.name_entry = Gtk.Entry(placeholder_text="Profile name", max_length=eq.MAX_PROFILE_NAME, width_chars=18)
+        self.name_entry = Gtk.Entry(placeholder_text="Preset name", max_length=eq.MAX_PROFILE_NAME, width_chars=18)
         self.name_entry.connect("activate", lambda *_: self._on_save_clicked())
         self.name_entry.connect("changed", lambda *_: (self.name_entry.remove_css_class("error"), self.name_error.set_label("")))
         row.append(self.name_entry)
@@ -290,6 +420,8 @@ class EqPage(Gtk.Box):
         for i, (scale, value) in enumerate(zip(self.scales, self.values)):
             scale.set_value(s.eq_gains[i])
             value.set_label(self._fmt(s.eq_gains[i]))
+        self.bass.set_value(s.bass)
+        self.bass_value.set_label("%s dB" % self._fmt(s.bass))
         self.preamp.set_value(s.eq_preamp)
         self.preamp_value.set_label(self._fmt(s.eq_preamp))
         self._update_level()
@@ -307,7 +439,7 @@ class EqPage(Gtk.Box):
             self.flow.remove(chip)
         self.profile_chips = {}
         for name in names:
-            chip = Gtk.ToggleButton(label=name, tooltip_text="Your profile: %s" % name)
+            chip = Gtk.ToggleButton(label=name, tooltip_text="Your preset: %s" % name)
             chip.add_css_class("chip")
             label = chip.get_child()
             label.set_ellipsize(Pango.EllipsizeMode.END)
@@ -341,8 +473,8 @@ class EqPage(Gtk.Box):
 
     def _update_level(self):
         s = self.state
-        auto = eq.headroom(s.eq_gains)
-        total = eq.master_gain(s.eq_gains, s.eq_preamp)
+        auto = eq.headroom(s.eq_gains, s.bass)
+        total = eq.master_gain(s.eq_gains, s.eq_preamp, s.bass)
         self.level.set_label("Overall level: %+.1f dB  (automatic headroom %+.1f dB, preamp %+.1f dB)" % (
             total + 0.0, auto + 0.0, s.eq_preamp + 0.0))
 

@@ -1,3 +1,4 @@
+import json
 import unittest
 
 from g560_lights import config, eq
@@ -6,136 +7,124 @@ G560 = "alsa_output.usb-Logitech_G560_Gaming_Speaker-00.analog-stereo"
 OTHER = "alsa_output.pci-hdmi"
 
 
-class FakePulse:
-    """Just enough of `pactl` to follow what PulseEq does, including speakers vanishing."""
+class FakeProcess:
+    """Stands in for the filter process: starting it creates the sink and its output stream."""
+
+    def __init__(self):
+        self.audio = None
+        self.running_on = None
+        self.starts = 0
+        self.text = ""
+
+    def master(self):
+        return self.running_on
+
+    def start(self, master, text):
+        self.stop()
+        self.running_on, self.text = master, text
+        self.starts += 1
+        self.audio.add_sink(eq.SINK_NAME, "G560 EQ")
+        self.audio.inputs.append(["900", self.audio.idx(master), eq.OUTPUT_NAME])
+
+    def stop(self):
+        if self.running_on:
+            self.running_on = None
+            self.audio.drop_sink(eq.SINK_NAME)
+            self.audio.inputs = [i for i in self.audio.inputs if i[2] != eq.OUTPUT_NAME]
+
+
+class FakeAudio:
+    """Just enough of `pactl` / `pw-cli` to follow what PipeWireEq does, including speakers vanishing."""
 
     def __init__(self, g560=True):
-        self.sinks = []  # (index, name)
-        self.modules = []  # (id, name, args)
-        self.inputs = []  # (id, sink index, driver)
+        self.sinks = {}  # name -> (index, description)
         self.next = 10
-        self.volume = {}
-        self.calls = []
-        self.default = ""
-        self.add_sink(OTHER)
+        self.volume, self.calls = {}, []
+        self.process = FakeProcess()
+        self.process.audio = self
+        self.add_sink(OTHER, "HDMI")
         if g560:
-            self.add_sink(G560)
-            self.default = G560
-        self.inputs = [("100", self.idx(G560 if g560 else OTHER), "app"), ("101", self.idx(G560 if g560 else OTHER), "app")]
+            self.add_sink(G560, "G560 Gaming Speaker")
+        self.default = G560 if g560 else OTHER
+        self.inputs = [["100", self.idx(self.default), "app"], ["101", self.idx(self.default), "app"]]
 
-    def add_sink(self, name):
-        self.sinks.append((str(self.next), name))
+    def eq(self, **kw):
+        return eq.PipeWireEq(run=self, process=self.process, **kw)
+
+    def add_sink(self, name, description=""):
+        self.sinks[name] = (self.next, description)
         self.next += 1
 
+    def drop_sink(self, name):
+        index = self.sinks.pop(name)[0]
+        for i in self.inputs:
+            if i[1] == index:
+                i[1] = self.idx(OTHER)
+
     def idx(self, name):
-        return dict((n, i) for i, n in self.sinks)[name]
+        return self.sinks[name][0]
 
-    def has(self, name):
-        return name in dict((n, i) for i, n in self.sinks)
-
-    # -- scenarios
     def vanish_speakers(self):
-        """USB drop: the speakers and anything built on them disappear; apps are rescued elsewhere."""
-        gone = {self.idx(G560)}
-        for mod in list(self.modules):
-            name = self._sink_name_of(mod)
-            if self.has(name):
-                gone.add(self.idx(name))
-            self.modules.remove(mod)
-        self.sinks = [s for s in self.sinks if s[0] not in gone]
-        self.inputs = [(i, self.idx(OTHER) if s in gone else s, d) for i, s, d in self.inputs if "ladspa" not in d]
+        self.drop_sink(G560)
+        self.process.stop()
         self.default = OTHER
 
     def return_speakers(self):
-        self.add_sink(G560)
+        self.add_sink(G560, "G560 Gaming Speaker")
 
-    @staticmethod
-    def _sink_name_of(mod):
-        return next(a.split("=", 1)[1] for a in mod[2].split() if a.startswith("sink_name="))
+    def on(self, sink):
+        return sorted(i[0] for i in self.inputs if i[1] == self.idx(sink) and i[2] == "app")
 
-    def __call__(self, *args):
-        self.calls.append(args)
-        cmd = args[0]
-        if args[:3] == ("list", "short", "sinks"):
-            return "".join("%s\t%s\tmodule\ts16le 2ch 44100Hz\tRUNNING\n" % s for s in self.sinks)
-        if args[:3] == ("list", "short", "modules"):
-            return "".join("%s\t%s\t%s\n" % m for m in self.modules)
-        if args[:3] == ("list", "short", "sink-inputs"):
-            return "".join("%s\t%s\t7\t%s\tfloat32le 2ch 44100Hz\n" % i for i in self.inputs)
-        if cmd == "load-module":
-            name = next(a.split("=", 1)[1] for a in args if a.startswith("sink_name="))
-            master = next(a.split("=", 1)[1] for a in args if a.startswith("sink_master="))
-            if not self.has(master):
-                raise eq.EqError("Failure: Module initialization failed")
-            mid = str(self.next); self.next += 1
-            self.modules.append((mid, args[1], " ".join(args[2:])))
-            self.add_sink(name)
-            self.inputs.append((str(self.next), self.idx(master), "module-ladspa-sink.c"))  # the filter's own output
-            self.next += 1
-            return mid
-        if cmd == "unload-module":
-            mod = next(m for m in self.modules if m[0] == args[1])
-            name = self._sink_name_of(mod)
-            self.modules.remove(mod)
-            self.sinks = [s for s in self.sinks if s[1] != name]
+    def __call__(self, *command):
+        self.calls.append(command)
+        if command[:4] == ("pactl", "-f", "json", "list"):
+            if command[4] == "sinks":
+                return json.dumps([{"name": n, "index": i, "description": d} for n, (i, d) in self.sinks.items()])
+            return json.dumps([{"index": int(i), "sink": s, "properties": {"node.name": n}} for i, s, n in self.inputs])
+        tool, cmd, args = command[0], command[1], command[2:]
+        if tool == "pw-cli" and cmd == "set-param":
             return ""
+        if cmd == "get-default-sink":
+            return self.default + "\n"
         if cmd == "set-default-sink":
-            self.default = args[1]
-            return ""
-        if cmd == "move-sink-input":
-            if args[1] not in {i for i, _, _ in self.inputs}:
-                raise eq.EqError("Failure: No such entity")
-            idx = self.idx(args[2])
-            self.inputs = [(i, idx if i == args[1] else s, d) for i, s, d in self.inputs]
-            return ""
-        if cmd == "get-sink-volume":
-            v = self.volume.get(args[1], 100)
-            return "Volume: front-left: 26000 /  %d%% / -12 dB,   front-right: 26000 /  %d%% / -12 dB\n" % (v, v)
-        if cmd == "get-sink-mute":
+            self.default = args[0]
+        elif cmd == "move-sink-input":
+            next(i for i in self.inputs if i[0] == args[0])[1] = self.idx(args[1])
+        elif cmd == "get-sink-volume":
+            v = self.volume.get(args[0], 100)
+            return "Volume: front-left: 26000 /  %d%% / -12 dB\n" % v
+        elif cmd == "get-sink-mute":
             return "Mute: no\n"
-        if cmd in ("set-sink-volume", "set-sink-mute"):
-            if cmd == "set-sink-volume":
-                self.volume[args[1]] = int(args[2].rstrip("%"))
-            return ""
-        raise AssertionError("unexpected pactl call %r" % (args,))
-
-    def on(self, sink_name):
-        idx = self.idx(sink_name)
-        return sorted(i for i, s, d in self.inputs if s == idx and "ladspa" not in d)
-
-
-class WithFakePlugin(unittest.TestCase):
-    def setUp(self):
-        self._find = eq.find_plugin
-        eq.find_plugin = lambda: "/fake/ladspa/caps.so"
-
-    def tearDown(self):
-        eq.find_plugin = self._find
+        elif cmd == "set-sink-volume":
+            self.volume[args[0]] = int(args[1].rstrip("%"))
+        elif cmd != "set-sink-mute":
+            raise AssertionError("unexpected call %r" % (command,))
+        return ""
 
 
 class CurveTests(unittest.TestCase):
-    def test_flat_is_all_zero(self):
-        self.assertEqual(eq.controls(eq.PRESETS["Flat"]), [0.0] * 10)
+    def test_flat_changes_nothing(self):
+        p = eq.params(eq.PRESETS["Flat"])
+        self.assertEqual(p["level:Mult"], 1.0)
+        self.assertEqual({v for k, v in p.items() if k != "level:Mult"}, {0.0})
 
-    def test_ten_bands_shifted_by_the_automatic_headroom(self):
+    def test_no_preset_can_boost_past_0_db(self):
         for name, gains in eq.PRESETS.items():
-            c = eq.controls(gains)
-            self.assertEqual(len(c), 10, name)
-            master = eq.master_gain(gains)
-            self.assertAlmostEqual(master, -max(0, max(gains)), places=6, msg=name)
-            for want, have in zip(gains, c):
-                self.assertAlmostEqual(want + master, have, places=2, msg=name)
-            self.assertLessEqual(max(c), 0.0 + 1e-9, "no preset may boost past 0 dB overall: " + name)
+            self.assertLessEqual(max(gains) + eq.master_gain(gains), 1e-9, name)
 
     def test_cuts_do_not_lower_the_level(self):
         self.assertEqual(eq.master_gain(eq.PRESETS["Less bass"]), 0.0)
 
-    def test_values_stay_inside_what_the_plugin_accepts(self):
-        lo, hi = eq.PLUGIN_RANGE
-        for gains in ([12] * 10, [-12] * 10, [12, -12] * 5):
-            for pre in (-12, 0, 12):
-                for v in eq.controls(gains, pre):
-                    self.assertTrue(lo <= v <= hi, (gains, pre, v))
+    def test_bass_boost_gets_its_own_headroom(self):
+        self.assertEqual(eq.headroom([0] * 10, bass=8), -8)
+        self.assertEqual(eq.headroom([6, 0, 0, 0, 0, 0, 0, 0, 0, 0], bass=4), -10)
+        self.assertEqual(eq.params([0] * 10, bass=40)["bass:Gain"], eq.BASS_MAX_DB)
+
+    def test_config_names_the_speakers_and_never_falls_back(self):
+        text = eq.filter_config(G560, eq.params(eq.PRESETS["Rock"], bass=3))
+        self.assertIn('"target.object": "%s"' % G560, text)
+        self.assertIn('"node.dont-fallback": true', text)
+        self.assertIn('"node.linger": true', text)  # waits for unplugged speakers instead of giving up
 
     def test_curve_passes_through_the_sliders(self):
         gains = [0, 0, 6, 0, 0, -4, 0, 0, 0, 0]
@@ -158,132 +147,182 @@ class CurveTests(unittest.TestCase):
     def test_out_of_range_gains_are_clamped(self):
         self.assertEqual(eq.clamp_gains([50, -50]), (12.0, -12.0))
 
-    def test_the_unsafe_plugin_is_gone(self):
-        self.assertEqual(eq.LABEL, "Eq10X2")
-        self.assertFalse(hasattr(eq, "PLUGIN_BANDS"))
 
+class FlowTests(unittest.TestCase):
+    def test_apply_starts_the_filter_and_moves_streams(self):
+        a = FakeAudio()
+        a.eq().apply(eq.PRESETS["Loudness"])
+        self.assertEqual(a.default, eq.SINK_NAME)
+        self.assertEqual(a.on(eq.SINK_NAME), ["100", "101"])
 
-class PulseEqFlowTests(WithFakePlugin):
-    def make(self, **kw):
-        fake = FakePulse(**kw)
-        return fake, eq.PulseEq(run=fake)
-
-    def test_apply_loads_filter_and_moves_streams(self):
-        fake, e = self.make()
-        e.apply(eq.PRESETS["Loudness"])
-        load = next(c for c in fake.calls if c[0] == "load-module")
-        self.assertIn("sink_master=" + G560, load)
-        self.assertIn("plugin=/fake/ladspa/caps.so", load)
-        self.assertIn("label=Eq10X2", load)
-        control = next(a for a in load if a.startswith("control="))
-        self.assertEqual(len(control[8:].split(",")), 10)
-        self.assertEqual(fake.default, "g560_eq_a")
-        self.assertEqual(fake.on("g560_eq_a"), ["100", "101"])
-        own = next(i for i in fake.inputs if "ladspa" in i[2])
-        self.assertEqual(own[1], fake.idx(G560))  # the filter's own output stays on the speakers
-
-    def test_update_swaps_filters_and_keeps_volume(self):
-        fake, e = self.make()
+    def test_the_filter_volume_is_left_to_the_system(self):
+        a = FakeAudio()
+        e = a.eq()
         e.apply(eq.PRESETS["Flat"])
-        fake.volume["g560_eq_a"] = 40
+        e.apply(eq.PRESETS["Flat"], rebuild=True)
+        self.assertEqual([c for c in a.calls if c[1] in ("set-sink-volume", "set-sink-mute")], [])
+
+    def test_volume_is_the_one_the_keys_change(self):
+        a = FakeAudio()
+        e = a.eq()
+        e.set_volume(70)  # equalizer off: the speakers
+        self.assertEqual(a.volume, {G560: 70})
+        self.assertIsNone(e.speaker_limit())
+        e.apply(eq.PRESETS["Flat"])
+        e.set_volume(30)  # equalizer on: its output, as the keys do
+        self.assertEqual(a.volume, {G560: 70, eq.SINK_NAME: 30})
+        self.assertEqual(e.volume(), (30, False))
+        self.assertEqual(e.speaker_limit(), 70)
+        a.volume[G560] = 100
+        self.assertIsNone(e.speaker_limit())
+
+    def test_a_settings_change_is_sent_live_without_restarting(self):
+        a = FakeAudio()
+        e = a.eq()
+        e.apply(eq.PRESETS["Flat"])
+        a.default = OTHER  # the user switched to their headset
         e.apply(eq.PRESETS["Rock"])
-        self.assertEqual([n for _, n in e.active()], ["g560_eq_b"])
-        self.assertEqual(fake.default, "g560_eq_b")
-        self.assertEqual(fake.volume["g560_eq_b"], 40)
-        self.assertEqual(fake.on("g560_eq_b"), ["100", "101"])
-        order = [c[0] for c in fake.calls if c[0] in ("load-module", "unload-module")]
-        self.assertEqual(order, ["load-module", "load-module", "unload-module"])  # new before old is removed
+        self.assertEqual(a.process.starts, 1)
+        self.assertEqual(a.default, OTHER)  # and a slider move does not steal it back
+        self.assertEqual(a.calls[-1][:3], ("pw-cli", "set-param", eq.SINK_NAME))
+        self.assertIn('"band0:Gain" 5.0', a.calls[-1][4])
 
     def test_remove_restores_speakers(self):
-        fake, e = self.make()
+        a = FakeAudio()
+        e = a.eq()
         e.apply(eq.PRESETS["Flat"])
         e.remove()
         self.assertFalse(e.is_active())
-        self.assertEqual(fake.default, G560)
-        self.assertEqual(fake.on(G560), ["100", "101"])
+        self.assertEqual(a.default, G560)
+        self.assertEqual(a.on(G560), ["100", "101"])
+
+    def test_remove_leaves_another_default_alone(self):
+        a = FakeAudio()
+        e = a.eq()
+        e.apply(eq.PRESETS["Flat"])
+        a.default = OTHER
+        e.remove()
+        self.assertEqual(a.default, OTHER)
 
     def test_remove_when_inactive_does_nothing(self):
-        fake, e = self.make()
-        e.remove()
-        self.assertEqual([c for c in fake.calls if c[0] not in ("list",)], [])
+        a = FakeAudio()
+        a.eq().remove()
+        self.assertEqual(a.calls, [])
 
     def test_no_speakers(self):
-        fake, e = self.make(g560=False)
+        a = FakeAudio(g560=False)
         with self.assertRaises(eq.EqError):
-            e.apply(eq.PRESETS["Flat"])
+            a.eq().apply(eq.PRESETS["Flat"])
+
+    def test_bluetooth_speakers_are_found_by_their_description(self):
+        a = FakeAudio(g560=False)
+        a.add_sink("bluez_output.10_94.1", "G560 Gaming Speaker")
+        self.assertEqual(a.eq().find_master(), "bluez_output.10_94.1")
+        a.add_sink(G560, "G560 Gaming Speaker")
+        self.assertEqual(a.eq().find_master(), G560)  # USB wins
 
     def test_default_sink_untouched_when_not_managed(self):
-        fake = FakePulse()
-        eq.PulseEq(manage_default=False, run=fake).apply(eq.PRESETS["Flat"])
-        self.assertEqual(fake.default, G560)
-
-    def test_missing_plugin_says_how_to_install_it(self):
-        eq.find_plugin = lambda: None
-        fake, e = self.make()
-        with self.assertRaises(eq.EqError) as cm:
-            e.apply(eq.PRESETS["Flat"])
-        self.assertIn("sudo apt install caps", str(cm.exception))
-        self.assertEqual([c for c in fake.calls if c[0] == "load-module"], [])
+        a = FakeAudio()
+        a.eq(manage_default=False).apply(eq.PRESETS["Flat"])
+        self.assertEqual(a.default, G560)
 
 
-class RecoveryTests(WithFakePlugin):
-    """The speakers vanish (USB drop / power) and come back: sound must come back with them."""
-
+class RecoveryTests(unittest.TestCase):
     def setUp(self):
-        super().setUp()
-        self.fake = FakePulse()
-        self.e = eq.PulseEq(run=self.fake)
+        self.a = FakeAudio()
+        self.e = self.a.eq()
 
-    def test_healthy_when_connected(self):
-        self.assertFalse(self.e.healthy())  # nothing loaded yet
+    def test_healthy_only_while_connected(self):
+        self.assertFalse(self.e.healthy())
         self.e.apply(eq.PRESETS["Loudness"])
         self.assertTrue(self.e.healthy())
-
-    def test_not_healthy_when_the_speakers_disappear(self):
-        self.e.apply(eq.PRESETS["Loudness"])
-        self.fake.vanish_speakers()
+        self.a.vanish_speakers()
         self.assertFalse(self.e.healthy())
 
-    def test_apps_are_brought_back_onto_the_eq_after_the_speakers_return(self):
+    def test_apps_are_brought_back_after_the_speakers_return(self):
         self.e.apply(eq.PRESETS["Loudness"])
         self.e.note_routed()
-        self.assertEqual(self.e.routed, {"100", "101"})
-        self.fake.vanish_speakers()
-        self.assertEqual(self.fake.on(OTHER), ["100", "101"])  # the system rescued them to another output
-        with self.assertRaises(eq.EqError):  # while the speakers are gone there is nothing to build on
+        self.a.vanish_speakers()
+        with self.assertRaises(eq.EqError):
             self.e.apply(eq.PRESETS["Loudness"])
-        self.fake.return_speakers()
+        self.a.return_speakers()
         self.e.apply(eq.PRESETS["Loudness"])
         self.assertTrue(self.e.healthy())
-        self.assertEqual(self.fake.default, "g560_eq_a")
-        self.assertEqual(self.fake.on("g560_eq_a"), ["100", "101"])  # sound is back on the speakers
+        self.assertEqual(self.a.on(eq.SINK_NAME), ["100", "101"])
 
-    def test_streams_the_user_moved_away_are_not_dragged_back_on_a_normal_update(self):
-        self.e.apply(eq.PRESETS["Flat"])
-        self.e.note_routed()
-        self.fake(*("move-sink-input", "101", OTHER))  # the user sent one app to HDMI on purpose
-        self.e.apply(eq.PRESETS["Rock"])  # an ordinary settings change, nothing was lost
-        self.assertEqual(self.fake.on(OTHER), ["101"])
+    def test_no_filter_process_is_left_when_the_speakers_are_gone(self):
+        for action in (lambda e: e.apply(eq.PRESETS["Flat"]), lambda e: e.reset_audio()):
+            a = FakeAudio()
+            e = a.eq()
+            e.apply(eq.PRESETS["Flat"])
+            a.drop_sink(G560)
+            with self.assertRaises(eq.EqError):
+                action(e)
+            self.assertFalse(e.is_active())
 
     def test_reset_audio_puts_everything_back_on_the_speakers(self):
         self.e.apply(eq.PRESETS["Loudness"])
-        self.fake(*("move-sink-input", "101", OTHER))
+        self.a(*("pactl", "move-sink-input", "101", OTHER))
         master, moved = self.e.reset_audio()
-        self.assertEqual(master, G560)
+        self.assertEqual((master, moved), (G560, 2))
         self.assertFalse(self.e.is_active())
-        self.assertEqual(self.fake.default, G560)
-        self.assertEqual(self.fake.on(G560), ["100", "101"])
+        self.assertEqual(self.a.default, G560)
+        self.assertEqual(self.a.on(G560), ["100", "101"])
 
-    def test_reset_audio_works_with_a_dead_filter_left_behind(self):
-        self.e.apply(eq.PRESETS["Loudness"])
-        self.fake.vanish_speakers()
-        self.fake.return_speakers()
-        master, _ = self.e.reset_audio()
-        self.assertEqual(self.fake.default, master)
+
+class VolumeCapTests(unittest.TestCase):
+    """Speakers and equalizer volumes multiply: moving the loudness between them must never be louder."""
+
+    def running(self, speakers, ours):
+        a = FakeAudio()
+        e = a.eq()
+        e.apply([0.0] * 10)
+        a.volume.update({G560: speakers, eq.SINK_NAME: ours})
+        a.calls.clear()
+        return a, e
+
+    @staticmethod
+    def volume_writes(a):
+        return [(c[2], c[3]) for c in a.calls if c[1] == "set-sink-volume"]
+
+    def test_removing_the_cap_lowers_the_equalizer_before_raising_the_speakers(self):
+        a, e = self.running(speakers=40, ours=91)
+        e.remove_cap()
+        self.assertEqual(self.volume_writes(a), [(eq.SINK_NAME, "36%"), (G560, "100%")])
+        self.assertIsNone(e.speaker_limit())
+
+    def test_removing_the_cap_does_nothing_without_one(self):
+        a, e = self.running(speakers=100, ours=50)
+        e.remove_cap()
+        e.process.stop()
+        e.remove_cap()  # equalizer off
+        self.assertEqual(self.volume_writes(a), [])
+
+    def test_turning_the_equalizer_off_hands_its_loudness_to_the_speakers_first(self):
+        a, e = self.running(speakers=100, ours=40)
+        e.remove()
+        self.assertEqual(self.volume_writes(a), [(G560, "40%"), (eq.SINK_NAME, "100%")])
+        first_move = next(i for i, c in enumerate(a.calls) if c[1] in ("set-default-sink", "move-sink-input"))
+        lowered = next(i for i, c in enumerate(a.calls) if c[1:3] == ("set-sink-volume", G560))
+        self.assertLess(lowered, first_move)
+
+    def test_reset_audio_keeps_the_loudness_too(self):
+        a, e = self.running(speakers=100, ours=30)
+        e.reset_audio()
+        self.assertEqual(a.volume[G560], 30)
+
+    def test_a_rebuild_holds_the_speakers_down_while_there_is_no_filter(self):
+        a, e = self.running(speakers=100, ours=40)
+        seen = []
+        start = e.process.start
+        e.process.start = lambda *args: (seen.append(a.volume[G560]), start(*args))
+        e.apply([0.0] * 10, rebuild=True)
+        self.assertEqual(seen, [40])
+        self.assertEqual((a.volume[G560], a.volume[eq.SINK_NAME]), (100, 40))
 
 
 class FakeEq:
-    """A scripted stand-in for PulseEq, to test EqService decisions."""
+    """A scripted stand-in for PipeWireEq, to test EqService decisions."""
 
     def __init__(self):
         self.sid = "100"
@@ -305,7 +344,7 @@ class FakeEq:
     def note_routed(self):
         pass
 
-    def apply(self, gains, preamp=0.0):
+    def apply(self, gains, preamp=0.0, bass=0.0, rebuild=False):
         if self.fail:
             raise eq.EqError(self.fail)
         self.applied.append((tuple(gains), preamp))
@@ -316,7 +355,7 @@ class FakeEq:
         self.is_healthy = self.active = False
 
 
-class ServiceLogicTests(WithFakePlugin):
+class ServiceLogicTests(unittest.TestCase):
     GAINS = tuple(eq.PRESETS["Loudness"])
 
     def make(self):
@@ -331,12 +370,12 @@ class ServiceLogicTests(WithFakePlugin):
     def cycle(self, svc):
         """One pass of the worker loop, without the thread or the wait."""
         with svc._lock:
-            enabled, gains, preamp = svc._want
+            enabled, gains, preamp, bass = svc._want
             force, svc._force = svc._force, False
         try:
             if enabled:
                 if not svc._tripped:
-                    svc._ensure(gains, preamp, force)
+                    svc._ensure(gains, preamp, bass, force)
             elif svc._applied is not None or svc.eq.is_active():
                 svc.eq.remove()
                 svc._applied = None
@@ -461,35 +500,25 @@ class ServiceTests(unittest.TestCase):
             self.assertTrue(all(-12 <= g <= 12 for g in s.eq_gains))
 
 
-class PreampTests(WithFakePlugin):
-    def test_default_preamp_is_zero_and_changes_nothing(self):
-        for name, gains in eq.PRESETS.items():
-            self.assertEqual(eq.controls(gains), eq.controls(gains, 0.0), name)
-
+class PreampTests(unittest.TestCase):
     def test_preamp_adds_to_the_automatic_headroom_both_ways(self):
         gains = eq.PRESETS["Bass boost"]
         base = eq.master_gain(gains)
         self.assertAlmostEqual(eq.master_gain(gains, 4.0), base + 4.0)
         self.assertAlmostEqual(eq.master_gain(gains, -6.5), base - 6.5)
-        shifted = [b - a for a, b in zip(eq.controls(gains), eq.controls(gains, 5.0))]
-        self.assertTrue(all(abs(d - 5.0) < 0.011 for d in shifted))  # every band moves together
 
     def test_preamp_can_cancel_the_headroom(self):
         gains = eq.PRESETS["Loudness"]
         self.assertAlmostEqual(eq.master_gain(gains, -eq.headroom(gains)), 0.0)
-        for want, have in zip(gains, eq.controls(gains, -eq.headroom(gains))):
-            self.assertAlmostEqual(want, have, places=2)
 
     def test_preamp_is_clamped(self):
         self.assertAlmostEqual(eq.master_gain(eq.PRESETS["Flat"], 99), eq.PREAMP_DB)
         self.assertAlmostEqual(eq.master_gain(eq.PRESETS["Flat"], -99), -eq.PREAMP_DB)
 
-    def test_preamp_reaches_the_audio_server(self):
-        fake = FakePulse()
-        eq.PulseEq(run=fake).apply(eq.PRESETS["Flat"], preamp=-3.0)
-        load = next(c for c in fake.calls if c[0] == "load-module")
-        control = next(a for a in load if a.startswith("control="))[8:].split(",")
-        self.assertEqual(control, ["-3.00"] * 10)
+    def test_preamp_reaches_the_filter(self):
+        a = FakeAudio()
+        a.eq().apply(eq.PRESETS["Flat"], preamp=-6.0)
+        self.assertIn('"Mult": %s' % round(10 ** (-6 / 20), 5), a.process.text)
 
     def test_preamp_roundtrips_and_bad_values_are_ignored(self):
         s = config.State(eq_preamp=-4.5)

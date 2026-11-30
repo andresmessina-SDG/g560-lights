@@ -1,11 +1,13 @@
 """Drives the real widgets in a dry-run app (no speakers, no audio changes).
 
-Opens a window briefly, so it only runs with G560_TEST_UI=1 and a display.
+Opens real windows, so it only runs with G560_TEST_UI=1 and a display. To keep them off
+your screen, run `gtk4-broadwayd :7 &` and set GDK_BACKEND=broadway BROADWAY_DISPLAY=:7.
 """
 
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 ENABLED = os.environ.get("G560_TEST_UI") == "1" and bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
@@ -164,6 +166,10 @@ class UiSmoke(unittest.TestCase):
     def test_start_at_login_is_a_toggle_on_the_settings_tab(self):
         from g560_lights import autostart
 
+        patched = mock.patch.object(autostart, "launcher", lambda: "/bin/true")  # as if installed
+        patched.start()
+        self.addCleanup(patched.stop)
+
         def script(win, out):
             page = win.settings_page
             win.show_tab("settings")
@@ -195,7 +201,7 @@ class UiSmoke(unittest.TestCase):
         def script(win, out):
             prev = win.preview
             w, h = prev.get_width(), prev.get_height()
-            r = min(53.0, w * 0.1)
+            r = min(82.0, w * 0.11)
             cy = (h - 44) / 2.0 + 4
             spots = {"left lobe": (w * 0.3 + 1.1 * r, cy + 0.35 * r), "left grille": (w * 0.3, cy),
                      "right lobe": (w * 0.7 - 1.1 * r, cy + 0.35 * r), "right grille": (w * 0.7, cy),
@@ -255,72 +261,193 @@ class UiSmoke(unittest.TestCase):
         out = self.run_app(script)
         self.assertEqual(out["labels"], ["All", "Left front", "Left rear", "Right front", "Right rear"])
 
-    def test_header_does_not_change_when_switching_tabs(self):
-        from gi.repository import GLib
+    def test_the_sidebar_switches_pages(self):
+        def script(win, out):
+            seen = []
+            for i, name in enumerate(win.pages):
+                win.sidebar.select_row(win.sidebar.get_row_at_index(i))
+                seen.append(win.stack.get_visible_child_name())
+            out["seen"] = seen
 
-        app_out = {}
-        os.environ["G560_LIGHTS_DRY_RUN"] = "1"
-        os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp()
-        from g560_lights import app as appmod
-        app = appmod.App(False)
-        names = ["lights", "eq", "settings"]
-        seen = {}
+        self.assertEqual(self.run_app(script)["seen"], ["lights", "eq", "profiles", "settings"])
 
-        def look(i):
-            win = app.win
-            win.show_tab(names[i])
-            GLib.timeout_add(500, lambda: measure(i))
-            return False
-
-        def measure(i):
-            win = app.win
-            ok, bounds = win.switcher.compute_bounds(win)
-            seen[names[i]] = (win.power_btn.get_visible(), round(bounds.get_x()), round(bounds.get_width()))
-            if i + 1 < len(names):
-                look(i + 1)
-            else:
-                app.quit()
-            return False
-
-        app.connect("activate", lambda *_: GLib.timeout_add(700, lambda: look(0)))
-        app.run([])
-        self.assertEqual(set(seen), set(names))
-        for name, (power_visible, x, width) in seen.items():
-            self.assertTrue(power_visible, "the power button must stay visible on the %s tab" % name)
-        positions = {(x, w) for _, x, w in seen.values()}
-        self.assertEqual(len(positions), 1, "the tabs moved between tabs: %s" % seen)
-
-    def test_window_grows_to_fit_a_taller_page(self):
-        from gi.repository import GLib
+    def test_every_page_fits_a_half_screen_tile(self):
+        from gi.repository import Gtk
 
         def script(win, out):
-            win.chips["static"].set_active(True)
-            out["before"] = win.get_height()
             win.chips["audio"].set_active(True)
-            win.blend_switch.set_active(True)  # the tallest Lights layout
+            win.blend_switch.set_active(True)  # the widest Lighting layout
+            for name in win.pages:
+                page = win.stack.get_child_by_name(name).get_child()
+                out[name] = page.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
 
-        app_out = {}
-        os.environ["G560_LIGHTS_DRY_RUN"] = "1"
-        os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp()
-        from g560_lights import app as appmod
-        app = appmod.App(False)
+        widths = self.run_app(script)
+        for name, width in widths.items():
+            self.assertLessEqual(width, 740, "%s needs %d px beside the sidebar" % (name, width))
 
-        def first():
-            script(app.win, app_out)
-            GLib.timeout_add(800, second)
-            return False
+    def test_the_window_opens_wide_enough_for_two_columns(self):
+        from g560_lights.app import MainWindow
 
-        def second():
-            app_out["after"] = app.win.get_height()
-            app_out["natural"] = app.win.get_content().measure(1, -1)[1]
-            app.quit()
-            return False
+        def script(win, out):
+            unshown = MainWindow(win.app)  # once shown, a small screen shrinks the window to fit
+            out["width"] = unshown.get_default_size()[0]
 
-        app.connect("activate", lambda *_: GLib.timeout_add(700, first))
-        app.run([])
-        self.assertGreaterEqual(app_out["after"], min(app_out["natural"], 1000) - 4,
-                                "window %(after)s px, content wants %(natural)s px" % app_out)
-        self.assertGreaterEqual(app_out["after"], app_out["before"])
+        self.assertGreater(self.run_app(script)["width"], 1240)
+
+    def test_a_slow_audio_server_does_not_block_the_volume_slider(self):
+        import time
+
+        class SlowAudio:
+            sent = []
+
+            def volume(self):
+                return (50, False)
+
+            def speaker_limit(self):
+                return None
+
+            def set_volume(self, percent):
+                time.sleep(0.3)
+                self.sent.append(percent)
+
+        def script(win, out):
+            page = win.eq_page
+            page.audio = SlowAudio()
+            started = time.monotonic()
+            for percent in range(10, 31):
+                page.volume.set_value(percent)
+            out["blocked_for"] = time.monotonic() - started
+            page._volume_jobs.shutdown(wait=True)
+            out["sent"] = page.audio.sent
+
+        out = self.run_app(script)
+        self.assertLess(out["blocked_for"], 0.2)
+        self.assertEqual(out["sent"][-1], 30)  # the final value arrives
+        self.assertLessEqual(len(out["sent"]), 3)  # without replaying the whole drag
+
+    def test_closing_with_the_equalizer_on_keeps_the_app_running(self):
+        def script(win, out):
+            win.chips["static"].set_active(True)  # a lighting effect that needs no app
+            quits = []
+            with mock.patch.object(win.app, "quit", lambda: quits.append(1)):
+                win.state.eq_enabled = True
+                win._on_close(win)
+                out["eq_on"] = (len(quits), win.get_visible())
+                win.present()
+                win.state.eq_enabled = False
+                win._on_close(win)
+                out["eq_off"] = len(quits)
+
+        out = self.run_app(script)
+        self.assertEqual(out["eq_on"], (0, False))  # hidden, still there to recover the equalizer
+        self.assertEqual(out["eq_off"], 1)
+
+    def test_the_remove_cap_button_shows_only_when_the_speakers_cap_the_volume(self):
+        def script(win, out):
+            from gi.repository import GLib
+
+            class Capped:
+                limit = 40
+
+                def volume(self):
+                    return (100, False) if self.limit else (40, False)
+
+                def speaker_limit(self):
+                    return self.limit
+
+                def remove_cap(self):
+                    self.limit = None
+
+            def settle():
+                page._volume_jobs.submit(lambda: None).result()
+                context = GLib.MainContext.default()
+                while context.pending():
+                    context.iteration(False)
+
+            page = win.eq_page
+            out["without_audio"] = page.cap_btn.get_visible()
+            page.audio = Capped()
+            page.refresh_volume()
+            settle()
+            out["capped"] = (page.cap_btn.get_visible(), page.volume.get_value())
+            page.cap_btn.emit("clicked")
+            settle()
+            settle()
+            out["after"] = (page.cap_btn.get_visible(), page.volume.get_value())
+
+        out = self.run_app(script)
+        self.assertFalse(out["without_audio"])
+        self.assertEqual(out["capped"], (True, 100))
+        self.assertEqual(out["after"], (False, 40))
+
+    @staticmethod
+    def spin_until(test, seconds=3.0):
+        """Let the app's threads and idle callbacks run until test() is true."""
+        import time
+        from gi.repository import GLib
+        context, end = GLib.MainContext.default(), time.monotonic() + seconds
+        while not test() and time.monotonic() < end:
+            context.iteration(False)
+            time.sleep(0.01)
+        return test()
+
+    def test_speaker_brightness_follows_the_g_button_and_can_be_set(self):
+        def script(win, out):
+            out["hidden_without_speakers"] = not win.level_row.get_visible()
+            win.show_speaker_level(50)  # the G button was pressed
+            out["shown"] = (win.level_row.get_visible(), win.level_btns[50].get_active())
+            sent = []
+            with mock.patch.object(win.engine, "set_speaker_level", lambda level, done: sent.append(level)):
+                win.level_btns[25].set_active(True)
+                win.show_speaker_level(0)  # following the speakers must not send anything back
+            out["sent"] = sent
+
+        out = self.run_app(script)
+        self.assertTrue(out["hidden_without_speakers"])
+        self.assertEqual(out["shown"], (True, True))
+        self.assertEqual(out["sent"], [25])
+
+    def test_start_up_lighting_is_saved_to_the_speakers(self):
+        spin_until = self.spin_until
+
+        def script(win, out):
+            page, s = win.settings_page, win.state
+            out["default"] = page.startup_row.get_selected()
+            win.chips["wave"].set_active(True)
+            page.startup_row.set_selected(2)  # Current lighting, but Wave is animated by the app
+            spin_until(lambda: page.startup_error.get_visible())
+            out["refused"] = (s.startup, page.startup_row.get_selected(), page.startup_error.get_visible())
+            win.chips["static"].set_active(True)
+            page.startup_row.set_selected(2)
+            spin_until(lambda: s.startup == "custom")
+            out["custom"] = (s.startup, s.startup_name, page.resave_btn.get_visible(), page.startup_error.get_visible(),
+                             page.startup_row.get_subtitle())
+            page.startup_row.set_selected(0)
+            spin_until(lambda: s.startup == "off")
+            out["off"] = (s.startup, page.resave_btn.get_visible())
+
+        out = self.run_app(script)
+        self.assertEqual(out["default"], 1)  # the factory rainbow, until something else is saved
+        self.assertEqual(out["refused"], ("rainbow", 1, True))
+        self.assertEqual(out["custom"], ("custom", "Static", True, False, "Saved: Static"))
+        self.assertEqual(out["off"], ("off", False))
+
+    def test_a_profile_restores_the_widgets(self):
+        def script(win, out):
+            win.chips["static"].set_active(True)
+            win.eq_page.bass.set_value(5)
+            win.profiles_page.name.set_text("Movie")
+            win.profiles_page.save()
+            win.chips["wave"].set_active(True)
+            win.eq_page.bass.set_value(0)
+            win.profiles_page.apply("Movie")
+            out["effect"] = win.chips["static"].get_active()
+            out["bass"] = win.eq_page.bass.get_value()
+            win.profiles_page.delete("Movie")
+            out["left"] = list(win.state.profiles)
+
+        out = self.run_app(script)
+        self.assertEqual((out["effect"], out["bass"], out["left"]), (True, 5.0, []))
 
 
 if __name__ == "__main__":

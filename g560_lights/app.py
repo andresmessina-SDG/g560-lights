@@ -5,7 +5,11 @@ import math
 import os
 import sys
 
-import gi
+# GTK's default (Vulkan) renderer left bits of text behind while scrolling on NVIDIA. Must be set
+# before GTK draws anything; setting GSK_RENDERER yourself still wins.
+os.environ.setdefault("GSK_RENDERER", "gl")
+
+import gi  # noqa: E402
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -15,8 +19,9 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 from . import APP_ID, __version__, config, effects  # noqa: E402
 from .device import ZONE_LEFT_FRONT, ZONE_LEFT_REAR, ZONE_NAMES, ZONE_RIGHT_FRONT, ZONE_RIGHT_REAR  # noqa: E402
 from .engine import Engine, NullSpeakers  # noqa: E402
-from .eq import EqService, NullEqService  # noqa: E402
+from .eq import EqService, NullEqService, PipeWireEq  # noqa: E402
 from .eq_page import EqPage  # noqa: E402
+from .profiles_page import ProfilesPage  # noqa: E402
 from .settings_page import SettingsPage  # noqa: E402
 
 PRESETS = [
@@ -30,6 +35,11 @@ CSS = b"""
 .chip:checked { background: @accent_bg_color; color: @accent_fg_color; }
 .status-card { background: alpha(@warning_bg_color, 0.25); border-radius: 12px; padding: 10px 14px; }
 .value-label { min-width: 34px; }
+/* the buttons in our grids highlight themselves: no second box from the grid cell */
+flowboxchild:hover, flowboxchild:active { background: none; }
+.sidebar { background: alpha(black, 0.28); }
+.sidebar row { padding: 12px 14px; border-radius: 10px; margin: 2px 8px; }
+.sidebar row:selected { background: alpha(@accent_bg_color, 0.28); }
 """
 
 def rgb01(color):
@@ -183,12 +193,12 @@ class SpeakerPreview(Gtk.DrawingArea):
     SUPPORT_CURVE = ((0.982, -0.190), (1.411, 0.822), (1.082, 1.165), (-0.007, 1.000))
     SUPPORT = _sample_cubic(*SUPPORT_CURVE, 24)  # the same curve as points, for clicks
     LIGHT = (0.832, 0.647, 0.30)  # x, y, radius of the round light
-    LABEL_GAP = 28  # px between the speakers' base and the LEFT / RIGHT labels
+    LABEL_GAP = 40  # px between the speakers' base and the LEFT / RIGHT labels
 
     def __init__(self, app_window):
         super().__init__()
         self.win = app_window
-        self.set_content_height(196)
+        self.set_content_height(300)
         self.set_hexpand(True)
         self.add_css_class("preview")
         self.set_draw_func(self._draw)
@@ -311,7 +321,7 @@ class SpeakerPreview(Gtk.DrawingArea):
             colors = [(0, 0, 0)] * 4
         editing = self.win.editing_zone()
         self.hit = {}
-        r = min(53.0, w * 0.1)
+        r = min(82.0, w * 0.11)
         label_space = 44
         cy = (h - label_space) / 2.0 + 4
         base_y = cy + r
@@ -366,7 +376,7 @@ class MainWindow(Adw.ApplicationWindow):
     ZONE_HINT_SHARED = "This second color is the same on every light."
 
     def __init__(self, app):
-        super().__init__(application=app, title="G560 Lights")
+        super().__init__(application=app, title="G560 Hub")
         self.app = app
         self.state = config.load()
         self.engine = app.engine
@@ -375,7 +385,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._building = True
         self._save_id = 0
         self._tick_id = 0
-        self.set_default_size(560, -1)  # as tall as the content needs
+        self.set_default_size(1280, 760)  # wide enough for two columns
         self.set_icon_name("g560-lights")
 
         self.connect("close-request", self._on_close)
@@ -392,7 +402,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.power_btn.connect("toggled", self._on_power)
         header.pack_start(self.power_btn)
         menu = Gio.Menu()
-        menu.append("About G560 Lights", "app.about")
+        menu.append("About G560 Hub", "app.about")
         menu.append("Quit", "app.quit")
         header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu))
 
@@ -410,48 +420,92 @@ class MainWindow(Adw.ApplicationWindow):
         self.preview = SpeakerPreview(self)
         page.append(self.preview)
 
-        page.append(self._build_effects())
-        page.append(self._build_sliders())
-        page.append(self._build_colors())
+        # two columns side by side; a breakpoint stacks them when the window is narrow
+        columns = Gtk.Box(spacing=18, homogeneous=True)
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        left.append(self._build_effects())
+        left.append(self._build_sliders())
+        columns.append(left)
+        self._stack_when_narrow(columns)
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.START)
+        right.append(self._build_colors())
+        columns.append(right)
+        page.append(columns)
 
-        self.eq_page = EqPage(self.state, self._eq_changed, on_reconnect=self.app.eqsvc.reconnect)
+        self.eq_page = EqPage(self.state, self._eq_changed, on_reconnect=self.app.eqsvc.reconnect,
+                              audio=self.app.audio_control)
+        self.profiles_page = ProfilesPage(self.state, on_apply=self._profile_applied, on_change=self._changed)
+        self.settings_page = SettingsPage(
+            on_about=lambda: self.app.activate_action("about", None), state=self.state,
+            on_save_startup=lambda look, done: self.engine.save_startup(look, self.state, done),
+            on_change=lambda: self._changed(push=False))
 
-        self.stack = Adw.ViewStack(vexpand=True)
-        self.stack.add_titled(self._scrolled(page), "lights", "Lights").set_icon_name("display-brightness-symbolic")
-        self.stack.add_titled(self._scrolled(self.eq_page), "eq", "Equalizer").set_icon_name("audio-volume-high-symbolic")
-        self.settings_page = SettingsPage(on_about=lambda: self.app.activate_action("about", None))
-        self.stack.add_titled(self._scrolled(self.settings_page), "settings", "Settings").set_icon_name("emblem-system-symbolic")
-        self.switcher = Adw.ViewSwitcherTitle(stack=self.stack, title="G560")
-        header.set_title_widget(self.switcher)
+        self.stack = Gtk.Stack(hexpand=True, vexpand=True)
+        self.sidebar = Gtk.ListBox()
+        self.sidebar.add_css_class("navigation-sidebar")
+        self.sidebar.set_size_request(190, -1)
+        self.pages = []
+        for name, label, icon, child, width in (
+                ("lights", "Lighting", "display-brightness-symbolic", page, 1100),
+                ("eq", "Sound", "audio-volume-high-symbolic", self.eq_page, 760),
+                ("profiles", "Profiles", "view-list-symbolic", self.profiles_page, 640),
+                ("settings", "Settings", "emblem-system-symbolic", self.settings_page, 640)):
+            self.stack.add_named(self._scrolled(child, width), name)
+            row = Gtk.Box(spacing=12)
+            row.append(Gtk.Image(icon_name=icon))
+            row.append(Gtk.Label(label=label, xalign=0))
+            self.sidebar.append(row)
+            self.pages.append(name)
+        self.sidebar.connect("row-selected", self._on_nav)
+        self.sidebar.select_row(self.sidebar.get_row_at_index(0))
 
+        side = Gtk.Box()
+        side.add_css_class("sidebar")
+        side.append(self.sidebar)
+        body = Gtk.Box()
+        body.append(side)
+        body.append(self.stack)
+
+        header.set_title_widget(Adw.WindowTitle(title="G560 Hub", subtitle="Logitech G560 LIGHTSYNC"))
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         outer.append(header)
-        outer.append(self.stack)
+        outer.append(body)
         self.set_content(outer)
 
-    @staticmethod
-    def _screen_limit():
-        """Tallest the content area may grow before it scrolls: the screen minus bars."""
-        try:
-            monitors = Gdk.Display.get_default().get_monitors()
-            return max(600, monitors.get_item(0).get_geometry().height - 160)
-        except (AttributeError, TypeError):
-            return 900
+    def _stack_when_narrow(self, columns):
+        self.set_size_request(360, 300)  # required for breakpoints
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 1240px"))
+        narrow.add_setter(columns, "orientation", Gtk.Orientation.VERTICAL)
+        narrow.add_setter(columns, "homogeneous", False)
+        self.add_breakpoint(narrow)
+        self.columns = columns
 
-    def _scrolled(self, child):
-        clamp = Adw.Clamp(maximum_size=560, child=child)
-        clamp.set_margin_start(16)
-        clamp.set_margin_end(16)
-        return Gtk.ScrolledWindow(
-            child=clamp, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER,
-            propagate_natural_height=True, max_content_height=self._screen_limit())
+    def _scrolled(self, child, width):
+        clamp = Adw.Clamp(maximum_size=width, child=child)
+        clamp.set_margin_start(20)
+        clamp.set_margin_end(20)
+        # AUTOMATIC: in a very narrow tile, scroll sideways rather than cut things off
+        return Gtk.ScrolledWindow(child=clamp, vexpand=True, hexpand=True, hscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
+
+    def _on_nav(self, _list, row):
+        if row is not None:
+            self.stack.set_visible_child_name(self.pages[row.get_index()])
 
     def show_tab(self, name):
-        if name in ("lights", "eq", "settings"):
-            self.stack.set_visible_child_name(name)
+        if name in self.pages:
+            self.sidebar.select_row(self.sidebar.get_row_at_index(self.pages.index(name)))
+
+    def _profile_applied(self):
+        """A profile replaced the lighting and sound settings: show and apply them."""
+        self.slot = 0
+        self._refresh()
+        self.eq_page.refresh()
+        self.app.eqsvc.set(self.state.eq_enabled, self.state.eq_gains, self.state.eq_preamp, self.state.bass)
+        self._changed()
+        self._sync_timer()
 
     def _eq_changed(self):
-        self.app.eqsvc.set(self.state.eq_enabled, self.state.eq_gains, self.state.eq_preamp)
+        self.app.eqsvc.set(self.state.eq_enabled, self.state.eq_gains, self.state.eq_preamp, self.state.bass)
         self._changed(push=False)
 
     def _build_effects(self):
@@ -573,12 +627,29 @@ class MainWindow(Adw.ApplicationWindow):
         self.slider_group = Adw.PreferencesGroup(title="Intensity")
         _, self.brightness, self.brightness_val = self._slider_row("Brightness", self._on_brightness)
         self.speed_row, self.speed, self.speed_val = self._slider_row("Speed", self._on_speed)
+
+        # The speakers' own dimmer: only these steps, and the G button steps through it too.
+        self.level_row = Adw.ActionRow(title="Speaker brightness", visible=False,
+                                       subtitle="The speakers' own dimmer, also set by their G button")
+        box = Gtk.Box(valign=Gtk.Align.CENTER)
+        box.add_css_class("linked")
+        self.level_btns = {}
+        for level, label in ((0, "Off"), (25, "25%"), (50, "50%"), (100, "100%")):
+            btn = Gtk.ToggleButton(label=label)
+            if self.level_btns:
+                btn.set_group(self.level_btns[0])
+            btn.connect("toggled", self._on_level_button, level)
+            self.level_btns[level] = btn
+            box.append(btn)
+        self.level_row.add_suffix(box)
+        self.slider_group.add(self.level_row)
         return self.slider_group
 
     def _slider_row(self, title, handler):
         row = Adw.ActionRow(title=title)
         scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 1, 100, 1)
-        scale.set_size_request(260, -1)
+        scale.set_size_request(180, -1)
+        scale.set_hexpand(True)
         scale.set_valign(Gtk.Align.CENTER)
         scale.set_draw_value(False)
         value = Gtk.Label(label="0")
@@ -649,20 +720,6 @@ class MainWindow(Adw.ApplicationWindow):
         self.brightness_val.set_label(str(s.brightness))
         self._refresh_recent()
         self._building = was
-        GLib.idle_add(self._fit_height)
-
-    def _fit_height(self):
-        """Grow the window downward when the content needs more room (never shrinks it)."""
-        try:
-            needed = self.get_content().measure(Gtk.Orientation.VERTICAL, -1)[1]
-            monitors = Gdk.Display.get_default().get_monitors()
-            limit = monitors.get_item(0).get_geometry().height - 100
-        except (AttributeError, TypeError):
-            return False
-        needed = min(needed, limit)
-        if needed > self.get_height() + 2:
-            self.set_default_size(self.get_width() or 560, needed)
-        return False
 
     def _refresh_recent(self):
         child = self.recent_holder.get_first_child()
@@ -785,6 +842,25 @@ class MainWindow(Adw.ApplicationWindow):
             self.state.speed = v
             self._changed()
 
+    def show_speaker_level(self, level):
+        """The speakers' own brightness changed (the G button, or set here), or None if they have none."""
+        self.level_row.set_visible(level is not None)
+        if level is not None:
+            was, self._building = self._building, True
+            self.level_btns[min(self.level_btns, key=lambda v: abs(v - level))].set_active(True)
+            self._building = was
+
+    def _on_level_button(self, btn, level):
+        if self._building or not btn.get_active():
+            return
+        self.engine.set_speaker_level(level, lambda ok, message: GLib.idle_add(self._level_done, ok, message))
+
+    def _level_done(self, ok, message):
+        if not ok:
+            self.show_status(False, message)
+        self.show_speaker_level(self.engine._speaker_level)  # what the speakers really have
+        return False
+
     def show_status(self, ok, message):
         self.status.set_label(message)
         self.status_rev.set_reveal_child(not ok)
@@ -804,9 +880,10 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _on_close(self, _win):
         info = effects.BY_ID[self.state.effect]
-        keep_running = self.state.power and not info.hardware
+        # an equalizer needs us too: to hand sound back if the speakers go, and to restore it after
+        keep_running = (self.state.power and not info.hardware) or self.state.eq_enabled
         if keep_running:
-            self.set_visible(False)  # keep animating in the background
+            self.set_visible(False)  # keep running in the background
             return True
         self._save_now()
         self.app.quit()
@@ -824,15 +901,20 @@ class App(Adw.Application):
         super().__init__(application_id=APP_ID + (".Dry" if self.dry_run else ""))
         self.background = background
         self.tab = tab
-        self.engine = Engine(device=NullSpeakers() if self.dry_run else None, on_status=self._on_status)
+        self.engine = Engine(device=NullSpeakers() if self.dry_run else None, on_status=self._on_status,
+                             on_speaker_level=self._on_speaker_level)
         self.eqsvc = NullEqService() if self.dry_run else EqService(
             on_status=self._on_eq_status, on_crash_loop=self._on_eq_crash_loop)
+        self.audio_control = None if self.dry_run else PipeWireEq()  # for the volume slider
         self.win = None
         self._last_status = (True, "")
 
     def _on_status(self, ok, message):
         self._last_status = (ok, message)
         GLib.idle_add(lambda: self.win and self.win.show_status(ok, message) and False)
+
+    def _on_speaker_level(self, level):
+        GLib.idle_add(lambda: self.win and self.win.show_speaker_level(level) and False)
 
     def _on_eq_status(self, ok, message):
         GLib.idle_add(self._show_eq_status, ok, message)
@@ -857,6 +939,7 @@ class App(Adw.Application):
 
     def do_startup(self):
         Adw.Application.do_startup(self)
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
         provider = Gtk.CssProvider()
         try:
             provider.load_from_data(CSS)
@@ -875,13 +958,15 @@ class App(Adw.Application):
         if self.win is None:
             self.win = MainWindow(self)
             self.engine.start(self.win.state)
-            self.eqsvc.start(self.win.state.eq_enabled, self.win.state.eq_gains, self.win.state.eq_preamp)
+            self.eqsvc.start(self.win.state.eq_enabled, self.win.state.eq_gains, self.win.state.eq_preamp,
+                             self.win.state.bass)
             if self.tab:
                 self.win.show_tab(self.tab)
             if self.background:
                 self.background = False
                 return
         self.win.show_status(*self._last_status)
+        self.win.show_speaker_level(self.engine._speaker_level)
         self.win.present()
 
     def _quit(self):
@@ -898,8 +983,8 @@ class App(Adw.Application):
 
     def _about(self, *_):
         dialog = Gtk.AboutDialog(
-            transient_for=self.win, modal=True, program_name="G560 Lights", version=__version__,
-            comments="Lighting control for Logitech G560 speakers on Linux.",
+            transient_for=self.win, modal=True, program_name="G560 Hub", version=__version__,
+            comments="Lighting and sound for Logitech G560 speakers on Linux. Built on G560 Lights.",
             logo_icon_name="g560-lights", license_type=Gtk.License.MIT_X11,
         )
         dialog.present()

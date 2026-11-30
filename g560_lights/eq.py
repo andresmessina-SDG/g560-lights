@@ -1,35 +1,36 @@
 """System-wide equalizer for the G560's audio output.
 
-The speakers have no EQ of their own, so we put a PulseAudio LADSPA filter sink (the
-`Eq10X2` stereo 10-band equalizer from the `caps` plugin suite) in front of the G560's
-sink and make it the default. Streams are moved onto it, so running apps keep playing.
-Changing a setting builds the new filter first and only then removes the old one, so
-audio does not drop out.
+The speakers have no EQ of their own, so we run a PipeWire filter chain (built-in biquad
+filters, no plugins) in front of the G560's output and make it the default. It runs as its
+own small `pipewire -c` process, so it keeps working after the app closes and cannot take
+the audio server down with it. Slider changes are sent to the running filter, so audio
+never drops out.
 
-Why `caps` and not a fancier plugin: the filter runs inside PulseAudio's real-time audio
-thread, and if that thread runs too long the kernel kills the *whole audio server* (every
-app loses its sound). The ZamGEQ31 plugin did that unpredictably; `caps` survived every
-stress test. The service below also watches for the audio server restarting, rebuilds the
-filter, moves apps back onto it, and gives up (switching the EQ off) if it keeps happening.
+The service below also watches for the speakers or the audio server going away, rebuilds
+the filter, and moves apps back onto it.
 """
 
+import json
 import math
 import os
+import signal
 import subprocess
 import threading
 import time
 
-PLUGIN_FILE = "caps.so"
-LABEL = "Eq10X2"
-SINK_NAMES = ("g560_eq_a", "g560_eq_b")  # alternate, so the name stays stable
-G560_MATCH = "Logitech_G560"
-INSTALL_HINT = "sudo apt install caps"
+SINK_NAME = "g560_eq"
+OUTPUT_NAME = "g560_eq.output"  # the filter's own stream into the speakers
+DESCRIPTION = "G560 EQ"  # the system saves the volume under this name
+G560_MATCH = "G560"  # in the sink's name (USB) or description (Bluetooth)
+BASS_HZ = 100.0
+BASS_MAX_DB = 12.0
+BAND_Q = 1.41  # about one octave per band
+START_TIMEOUT = 5.0
 
-# The 10 sliders, and the plugin's 10 bands: the same octave centres, so no interpolation.
+# The 10 sliders: one peaking filter each, at octave centres.
 UI_BANDS = (31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
 MAX_DB = 12.0
 PREAMP_DB = 12.0  # preamp range, +/-
-PLUGIN_RANGE = (-48.0, 24.0)  # what each band control accepts
 
 # dB at 31, 63, 125, 250, 500, 1k, 2k, 4k, 8k, 16k
 PRESETS = {
@@ -76,33 +77,69 @@ def curve(ui_gains, freqs):
     return out
 
 
-def headroom(ui_gains):
+def clamp_bass(bass):
+    return max(0.0, min(BASS_MAX_DB, float(bass)))
+
+
+def headroom(ui_gains, bass=0.0):
     """dB the whole signal is lowered by, so the largest boost cannot clip."""
-    return -max(0.0, max(clamp_gains(ui_gains)))
+    gains = clamp_gains(ui_gains)
+    peak = max(0.0, max(gains))
+    if clamp_bass(bass):  # the bass shelf stacks on the lowest bands
+        peak = max(peak, clamp_bass(bass) + max(gains[:3]))
+    return -peak
 
 
 def clamp_preamp(preamp):
     return max(-PREAMP_DB, min(PREAMP_DB, float(preamp)))
 
 
-def master_gain(ui_gains, preamp=0.0):
+def master_gain(ui_gains, preamp=0.0, bass=0.0):
     """Overall level change in dB: the automatic headroom plus the user's preamp."""
-    return max(-24.0, min(24.0, headroom(ui_gains) + clamp_preamp(preamp)))
+    return max(-24.0, min(24.0, headroom(ui_gains, bass) + clamp_preamp(preamp)))
 
 
-def controls(ui_gains, preamp=0.0):
-    """The 10 band values sent to the plugin.
-
-    The plugin has no master gain, so the overall level change (automatic headroom, then
-    the preamp, which can go either way) is added to every band.
-    """
-    master = master_gain(ui_gains, preamp)
-    lo, hi = PLUGIN_RANGE
-    return [round(max(lo, min(hi, g + master)), 2) + 0.0 for g in clamp_gains(ui_gains)]
+def params(ui_gains, preamp=0.0, bass=0.0):
+    """{filter control name: value} for the running filter."""
+    out = {"band%d:Gain" % i: round(g, 2) for i, g in enumerate(clamp_gains(ui_gains))}
+    out["bass:Gain"] = round(clamp_bass(bass), 2)
+    out["level:Mult"] = round(10 ** (master_gain(ui_gains, preamp, bass) / 20.0), 5)
+    return out
 
 
-def control_arg(ui_gains, preamp=0.0):
-    return ",".join("%.2f" % v for v in controls(ui_gains, preamp))
+def filter_config(master, values):
+    """The `pipewire -c` configuration for a filter that plays into `master`."""
+    def node(name, label, control):
+        return {"type": "builtin", "name": name, "label": label, "control": control}
+
+    nodes = [node("band%d" % i, "bq_peaking", {"Freq": float(f), "Q": BAND_Q, "Gain": values["band%d:Gain" % i]})
+             for i, f in enumerate(UI_BANDS)]
+    nodes.append(node("bass", "bq_lowshelf", {"Freq": BASS_HZ, "Q": 0.7, "Gain": values["bass:Gain"]}))
+    nodes.append(node("level", "linear", {"Mult": values["level:Mult"], "Add": 0.0}))
+    links = [{"output": a["name"] + ":Out", "input": b["name"] + ":In"} for a, b in zip(nodes, nodes[1:])]
+    chain = {
+        "node.description": DESCRIPTION,
+        "filter.graph": {"nodes": nodes, "links": links},
+        "audio.channels": 2,
+        "audio.position": ["FL", "FR"],
+        "capture.props": {"node.name": SINK_NAME, "media.class": "Audio/Sink"},
+        # Never fall back to another output (that could be the filter itself); linger, so that it
+        # reconnects when the speakers come back (replug, standby) even with the app closed.
+        "playback.props": {"node.name": OUTPUT_NAME, "node.passive": True,
+                           "node.dont-fallback": True, "node.linger": True, "target.object": master},
+    }
+    conf = {
+        "context.spa-libs": {"audio.convert.*": "audioconvert/libspa-audioconvert",
+                             "support.*": "support/libspa-support"},
+        "context.modules": [
+            {"name": "libpipewire-module-rt", "flags": ["ifexists", "nofail"]},
+            {"name": "libpipewire-module-protocol-native"},
+            {"name": "libpipewire-module-client-node"},
+            {"name": "libpipewire-module-adapter"},
+            {"name": "libpipewire-module-filter-chain", "args": chain},
+        ],
+    }
+    return "\n".join("%s = %s" % (key, json.dumps(value, indent=2)) for key, value in conf.items()) + "\n"
 
 
 def matching_preset(gains):
@@ -129,29 +166,14 @@ def valid_profile_name(name, existing=()):
     """(ok, message) for a name the user typed. Existing custom names may be overwritten."""
     name = name.strip()
     if not name:
-        return False, "Give the profile a name."
+        return False, "Give the preset a name."
     if len(name) > MAX_PROFILE_NAME:
         return False, "Use %d characters or fewer." % MAX_PROFILE_NAME
     if name.lower() in {p.lower() for p in PRESETS}:
         return False, "That is a built-in preset name."
     if name not in existing and len(list(existing)) >= MAX_PROFILES:
-        return False, "You can keep up to %d profiles." % MAX_PROFILES
+        return False, "You can keep up to %d presets." % MAX_PROFILES
     return True, ""
-
-
-def find_plugin():
-    """Absolute path of the caps LADSPA library, or None."""
-    dirs = [d for d in os.environ.get("LADSPA_PATH", "").split(":") if d]
-    dirs += ["/usr/lib/ladspa", "/usr/local/lib/ladspa", "/usr/lib/x86_64-linux-gnu/ladspa"]
-    for d in dirs:
-        path = os.path.join(d, PLUGIN_FILE)
-        if os.path.exists(path):
-            return path
-    return None
-
-
-def plugin_available():
-    return find_plugin() is not None
 
 
 def conflicting_apps():
@@ -166,103 +188,145 @@ def conflicting_apps():
     return found
 
 
-# ------------------------------------------------------- talking to PulseAudio
-def _pactl(*args):
+# ------------------------------------------------------- talking to PipeWire
+def _run(*command):
     try:
-        result = subprocess.run(["pactl", *args], capture_output=True, text=True, timeout=10)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
     except FileNotFoundError:
-        raise EqError("pactl not found (install pulseaudio-utils)")
+        raise EqError("%s not found (install pipewire and libpulse)" % command[0])
     except subprocess.TimeoutExpired:
         raise EqError("The audio server did not answer")
     if result.returncode != 0:
-        raise EqError((result.stderr or result.stdout).strip() or "pactl failed")
+        raise EqError((result.stderr or result.stdout).strip() or "%s failed" % command[0])
     return result.stdout
 
 
-def is_filter_stream(row):
-    """True for the filter's own output stream (it must stay on the speakers)."""
-    return len(row) > 3 and "module-ladspa-sink" in row[3]
+class FilterProcess:
+    """The `pipewire -c` process that holds the filter. Found again through a pid file."""
+
+    def __init__(self, directory=None):
+        directory = directory or os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "g560-hub")
+        self.conf = os.path.join(directory, "eq.conf")
+        self.state = os.path.join(directory, "eq.json")
+
+    def _saved(self):
+        try:
+            with open(self.state) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def _pid(self):
+        pid = self._saved().get("pid")
+        try:  # make sure the pid is still our filter and not a recycled number
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                return pid if self.conf.encode() in f.read().split(b"\0") else None
+        except (OSError, TypeError):
+            return None
+
+    def master(self):
+        """The output the running filter plays into, or None if it is not running."""
+        return self._saved().get("master") if self._pid() else None
+
+    def start(self, master, text):
+        self.stop()
+        os.makedirs(os.path.dirname(self.conf), mode=0o700, exist_ok=True)
+        with open(self.conf, "w") as f:
+            f.write(text)
+        try:
+            child = subprocess.Popen(["pipewire", "-c", self.conf], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            raise EqError("Could not start the equalizer: %s" % e)
+        threading.Thread(target=child.wait, daemon=True).start()  # reap it when it exits
+        with open(self.state, "w") as f:
+            json.dump({"pid": child.pid, "master": master}, f)
+
+    def stop(self):
+        pid = self._pid()
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+            deadline = time.monotonic() + 2.0
+            while self._pid() and time.monotonic() < deadline:
+                time.sleep(0.02)
+        try:
+            os.unlink(self.state)
+        except OSError:
+            pass
 
 
-class PulseEq:
-    """The EQ filter sink. `run` is injectable so the command flow is testable."""
+class PipeWireEq:
+    """The EQ filter. `run` and `process` are injectable so the command flow is testable."""
 
-    def __init__(self, master=None, manage_default=True, run=_pactl):
+    def __init__(self, master=None, manage_default=True, run=_run, process=None):
         self.master = master
         self.manage_default = manage_default
         self.run = run
+        self.process = process or FilterProcess()
         self.routed = set()  # apps' streams last seen on the EQ: to bring back after a loss
 
     # -- queries
-    def _rows(self, what):
-        return [line.split("\t") for line in self.run("list", "short", what).splitlines() if line.strip()]
+    def _list(self, what):
+        try:
+            return json.loads(self.run("pactl", "-f", "json", "list", what))
+        except ValueError:
+            raise EqError("Could not read the list of %s from the audio server" % what)
+
+    def _sinks(self):
+        return {s["name"]: s for s in self._list("sinks")}
 
     def find_master(self):
+        """The G560's own output (USB preferred over Bluetooth)."""
         if self.master:
             return self.master
-        for row in self._rows("sinks"):
-            if len(row) > 1 and G560_MATCH in row[1] and not row[1].startswith("g560_eq"):
-                return row[1]
-        raise EqError("G560 audio output not found. Is the USB cable plugged in?")
-
-    def active(self):
-        """[(module_id, sink_name)] for the filter sinks we have loaded."""
-        found = []
-        for row in self._rows("modules"):
-            if len(row) > 2 and row[1] == "module-ladspa-sink":
-                for name in SINK_NAMES:
-                    if "sink_name=" + name in row[2].split():
-                        found.append((row[0], name))
-        return found
+        found = [name for name, sink in self._sinks().items() if name != SINK_NAME
+                 and (G560_MATCH in name or G560_MATCH in (sink.get("description") or ""))]
+        if not found:
+            raise EqError("G560 audio output not found. Is it plugged in or connected?")
+        return sorted(found, key=lambda n: not n.startswith("alsa_output"))[0]
 
     def is_active(self):
-        return bool(self.active())
+        return self.process.master() is not None
 
-    def _sink_index(self):
-        return {row[1]: row[0] for row in self._rows("sinks") if len(row) > 1}
-
-    def _movable_inputs(self, from_sinks):
-        """Stream ids currently on one of `from_sinks` (sink names), excluding the filter's own."""
-        index = self._sink_index()
-        wanted = {index[s] for s in from_sinks if s in index}
-        return [row[0] for row in self._rows("sink-inputs") if len(row) > 3 and row[1] in wanted and not is_filter_stream(row)]
+    def _own_stream(self):
+        return next((i for i in self._list("sink-inputs")
+                     if i.get("properties", {}).get("node.name") == OUTPUT_NAME), None)
 
     def healthy(self):
-        """True if the filter is loaded, the speakers are there, and the two are connected."""
+        """True if the filter runs and is connected to the speakers."""
         try:
-            if not self.active():
-                return False
-            sinks = self._sink_index()
             master = self.find_master()
-            if master not in sinks or not any(n in sinks for _, n in self.active()):
+            if self.process.master() != master:
                 return False
-            return any(is_filter_stream(r) and r[1] == sinks[master] for r in self._rows("sink-inputs"))
+            sinks, own = self._sinks(), self._own_stream()
+            return SINK_NAME in sinks and master in sinks and own is not None and own["sink"] == sinks[master]["index"]
         except EqError:
             return False
 
-    def note_routed(self):
-        """Remember which apps are using the EQ, so they can be brought back if it is lost."""
-        names = [n for _, n in self.active()]
-        if names:
-            self.routed = set(self._movable_inputs(names))
+    def _streams_on(self, names):
+        """Ids of app streams currently playing into one of the sinks `names`."""
+        sinks = self._sinks()
+        wanted = {sinks[n]["index"] for n in names if n in sinks}
+        return [str(i["index"]) for i in self._list("sink-inputs")
+                if i["sink"] in wanted and i.get("properties", {}).get("node.name") != OUTPUT_NAME]
 
-    def server_id(self):
-        """Identifies the running audio server (its pid): changes when it restarts."""
-        bases = [os.environ.get("PULSE_RUNTIME_PATH"), os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "pulse")]
-        for base in bases:
-            if base:
-                try:
-                    with open(os.path.join(base, "pid")) as f:
-                        return f.read().strip()
-                except OSError:
-                    continue
-        return None
+    def _app_streams(self):
+        return [str(i["index"]) for i in self._list("sink-inputs")
+                if i.get("properties", {}).get("node.name") != OUTPUT_NAME]
 
-    def _volume_of(self, sink):
-        """(percent, muted) of a sink, or None."""
+    def _output(self):
+        """Where apps play: the equalizer while it runs (what the volume keys change), else the speakers."""
+        return SINK_NAME if self.is_active() else self.find_master()
+
+    def volume(self, sink=None):
+        """(percent, muted), or None."""
         try:
-            vol = self.run("get-sink-volume", sink)
-            mute = self.run("get-sink-mute", sink)
+            sink = sink or self._output()
+            vol = self.run("pactl", "get-sink-volume", sink)
+            mute = self.run("pactl", "get-sink-mute", sink)
         except EqError:
             return None
         for token in vol.replace("/", " ").split():
@@ -270,98 +334,146 @@ class PulseEq:
                 return int(token[:-1]), "yes" in mute
         return None
 
-    # -- actions
-    def apply(self, ui_gains, preamp=0.0):
-        """Turn the EQ on, or switch it to new settings, without a dropout."""
-        plugin = find_plugin()
-        if plugin is None:
-            raise EqError("The EQ plugin is missing. Install it with: %s" % INSTALL_HINT)
-        master = self.find_master()
-        old = self.active()
-        busy = {name for _, name in old}
-        new_name = next((n for n in SINK_NAMES if n not in busy), SINK_NAMES[0])
-        carry = self._volume_of(old[0][1]) if old else None
+    def set_volume(self, percent):
+        self.run("pactl", "set-sink-volume", self._output(), "%d%%" % max(0, min(100, percent)))
 
+    def speaker_limit(self):
+        """The speakers' own level if it is holding the equalizer's output back, else None."""
         try:
-            self.run(
-                "load-module", "module-ladspa-sink",
-                "sink_name=" + new_name, "sink_master=" + master,
-                "plugin=" + plugin, "label=" + LABEL,
-                "control=" + control_arg(ui_gains, preamp),
-                "sink_properties=\"device.description='G560 EQ'\"",  # PulseAudio quoting
-            )
-        except EqError as e:
-            raise EqError("Could not start the equalizer: %s" % e)
+            if not self.is_active():
+                return None
+            found = self.volume(self.find_master())
+        except EqError:
+            return None
+        return found[0] if found and found[0] < 100 else None
 
-        if carry:
-            self.run("set-sink-volume", new_name, "%d%%" % carry[0])
-            self.run("set-sink-mute", new_name, "1" if carry[1] else "0")
-        if self.manage_default:
-            self.run("set-default-sink", new_name)
-        streams = set(self._movable_inputs([master] + [n for _, n in old]))
-        if not old and self.routed:
-            # The filter was lost (speakers unplugged, audio server restarted) and the system moved
-            # the apps elsewhere: bring back the ones that were using the EQ.
-            alive = {r[0] for r in self._rows("sink-inputs") if not is_filter_stream(r)}
-            streams |= self.routed & alive
-        for stream in sorted(streams, key=lambda x: int(x) if x.isdigit() else 0):
+    # The speakers' volume and the equalizer's multiply. Loudness can move between the two, but
+    # always by lowering one before raising the other, so nothing gets louder on the way.
+    def _set_sink_volume(self, sink, percent):
+        self.run("pactl", "set-sink-volume", sink, "%d%%" % percent)
+
+    def remove_cap(self):
+        """Speakers to 100% and the equalizer lowered to match: same loudness, room to turn up."""
+        limit, ours = self.speaker_limit(), self.volume(SINK_NAME)
+        if limit is None or ours is None:
+            return
+        master = self.find_master()
+        self._set_sink_volume(SINK_NAME, ours[0] * limit // 100)
+        self._set_sink_volume(master, 100)
+
+    def _hand_down(self, master):
+        """Before the equalizer goes away: put its loudness on the speakers, so sound reaching them
+        directly is no louder. Returns (equalizer, speakers) as they were, or None if unchanged."""
+        ours, theirs = self.volume(SINK_NAME), self.volume(master)
+        if not ours or not theirs or ours[0] >= 100:
+            return None
+        self._set_sink_volume(master, ours[0] * theirs[0] // 100)
+        self._set_sink_volume(SINK_NAME, 100)
+        return ours[0], theirs[0]
+
+    def server_id(self):
+        """Identifies the running audio server (its pid): changes when it restarts."""
+        try:
+            with open(os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "pulse", "pid")) as f:
+                return f.read().strip()
+        except OSError:
+            return None
+
+    def note_routed(self):
+        """Remember which apps are using the EQ, so they can be brought back if it is lost."""
+        if self.is_active():
+            self.routed = set(self._streams_on([SINK_NAME]))
+
+    # -- actions
+    def _move(self, streams, sink):
+        for stream in sorted(streams, key=int):
             try:
-                self.run("move-sink-input", stream, new_name)
+                self.run("pactl", "move-sink-input", stream, sink)
             except EqError:
                 pass  # the stream ended in the meantime
-        for module_id, _ in old:
-            self.run("unload-module", module_id)
+
+    def apply(self, ui_gains, preamp=0.0, bass=0.0, rebuild=False):
+        """Turn the EQ on, or send new settings to the running filter."""
+        try:
+            master = self.find_master()
+        except EqError:
+            self.process.stop()  # nothing to play into: do not leave an idle filter behind
+            raise
+        values = params(ui_gains, preamp, bass)
+        if not rebuild and self.healthy():
+            pairs = " ".join('"%s" %s' % item for item in values.items())
+            self.run("pw-cli", "set-param", SINK_NAME, "Props", "{ params = [ %s ] }" % pairs)
+            return
+        if master not in self._sinks():
+            raise EqError("G560 audio output not found. Is it plugged in or connected?")
+
+        was_running = self.is_active()
+        held = self._hand_down(master) if was_running else None  # apps play direct while it restarts
+        self.process.start(master, filter_config(master, values))
+        deadline = time.monotonic() + START_TIMEOUT
+        while not self.healthy():
+            if time.monotonic() > deadline:
+                self.process.stop()
+                raise EqError("Could not start the equalizer")
+            time.sleep(0.05)
+
+        # Its volume is left to the system, which restores the level the user last set.
+        if self.manage_default:
+            self.run("pactl", "set-default-sink", SINK_NAME)
+        streams = set(self._streams_on([master, SINK_NAME]))
+        if not was_running and self.routed:
+            # The filter was lost (speakers unplugged, audio server restarted) and the system moved
+            # the apps elsewhere: bring back the ones that were using the EQ.
+            streams |= self.routed & set(self._app_streams())
+        self._move(streams, SINK_NAME)
         self.routed = streams
+        if held:  # a rebuild: back to how the volumes were
+            self._set_sink_volume(SINK_NAME, held[0])
+            self._set_sink_volume(master, held[1])
 
     def remove(self):
         """Turn the EQ off and hand everything back to the speakers."""
-        old = self.active()
         self.routed = set()
-        if not old:
+        if not self.is_active():
             return
-        master = self.find_master()
-        names = [n for _, n in old]
-        if self.manage_default:
-            self.run("set-default-sink", master)
-        for stream in self._movable_inputs(names):
-            try:
-                self.run("move-sink-input", stream, master)
-            except EqError:
-                pass
-        for module_id, _ in old:
-            self.run("unload-module", module_id)
+        try:
+            master = self.find_master()
+            self._hand_down(master)
+            if self.manage_default and self.run("pactl", "get-default-sink").strip() == SINK_NAME:
+                self.run("pactl", "set-default-sink", master)
+            self._move(self._streams_on([SINK_NAME]), master)
+        finally:
+            self.process.stop()
 
     def reset_audio(self):
-        """Emergency: drop any filter, make the speakers the default, put every app on them."""
-        master = self.find_master()
-        for module_id, _ in self.active():
-            try:
-                self.run("unload-module", module_id)
-            except EqError:
-                pass
+        """Emergency: drop the filter, make the speakers the default, put every app on them."""
+        try:
+            if self.is_active():
+                self._hand_down(self.find_master())
+        except EqError:
+            pass
+        self.process.stop()  # this must work even with the speakers gone
         self.routed = set()
-        self.run("set-default-sink", master)
-        moved = 0
-        for row in self._rows("sink-inputs"):
-            if not is_filter_stream(row):
-                try:
-                    self.run("move-sink-input", row[0], master)
-                    moved += 1
-                except EqError:
-                    pass
-        return master, moved
+        try:
+            master = self.find_master()
+        except EqError as e:
+            raise EqError("The equalizer was removed. %s" % e)
+        self.run("pactl", "set-default-sink", master)
+        streams = self._app_streams()
+        self._move(streams, master)
+        return master, len(streams)
 
 
 class NullEqService:
     """Does nothing; used in dry-run mode so a test build never touches the real audio setup."""
 
-    def start(self, enabled, gains, preamp=0.0):
+    def start(self, enabled, gains, preamp=0.0, bass=0.0):
         pass
 
     def stop(self):
         pass
 
-    def set(self, enabled, gains, preamp=0.0):
+    def set(self, enabled, gains, preamp=0.0, bass=0.0):
         pass
 
     def reconnect(self):
@@ -381,12 +493,12 @@ class EqService:
     CRASH_LIMIT = 2  # audio-server restarts within the window before giving up
 
     def __init__(self, on_status=None, eq=None, on_crash_loop=None, poll=2.0, now=time.monotonic):
-        self.eq = eq or PulseEq()
+        self.eq = eq or PipeWireEq()
         self.on_status = on_status or (lambda ok, message: None)
         self.on_crash_loop = on_crash_loop or (lambda message: None)
         self.poll = poll
         self.now = now
-        self._want = (False, tuple([0.0] * len(UI_BANDS)), 0.0)
+        self._want = (False, tuple([0.0] * len(UI_BANDS)), 0.0, 0.0)
         self._applied = None
         self._lock = threading.Lock()
         self._wake = threading.Event()
@@ -399,8 +511,8 @@ class EqService:
         self._sid = None
         self._down = False
 
-    def start(self, enabled, gains, preamp=0.0):
-        self.set(enabled, gains, preamp)
+    def start(self, enabled, gains, preamp=0.0, bass=0.0):
+        self.set(enabled, gains, preamp, bass)
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -410,12 +522,12 @@ class EqService:
         if self._thread:
             self._thread.join(timeout=3)
 
-    def set(self, enabled, gains, preamp=0.0):
+    def set(self, enabled, gains, preamp=0.0, bass=0.0):
         with self._lock:
             if enabled and not self._want[0]:  # switched on by the user: a fresh start
                 self._tripped = False
                 self._restarts = []
-            self._want = (bool(enabled), clamp_gains(gains), clamp_preamp(preamp))
+            self._want = (bool(enabled), clamp_gains(gains), clamp_preamp(preamp), clamp_bass(bass))
         self._wake.set()
 
     def reconnect(self):
@@ -435,7 +547,7 @@ class EqService:
     def friendly(message):
         low = message.lower()
         if "not found" in low and "g560" in low:
-            return ("The G560's audio output is gone (USB cable or power?). "
+            return ("The G560's audio output is gone (cable, Bluetooth or power?). "
                     "The equalizer comes back by itself when it returns.")
         if "connection" in low and ("fail" in low or "refused" in low or "terminated" in low):
             return "The audio server restarted. Reconnecting the equalizer\u2026"
@@ -453,9 +565,7 @@ class EqService:
             return True
         return False
 
-    def _ensure(self, gains, preamp, force):
-        if not plugin_available():
-            raise EqError("The EQ plugin is missing. Install it with: %s" % INSTALL_HINT)
+    def _ensure(self, gains, preamp, bass, force):
         sid = self.eq.server_id()
         restarted = False
         if sid is not None and self._sid is not None and sid != self._sid:
@@ -465,20 +575,20 @@ class EqService:
         self._sid, self._down = sid, False
         if restarted and self._note_restart():
             return
-        if force or self._applied != (gains, preamp) or not self.eq.healthy():
-            self.eq.apply(gains, preamp)
-            self._applied = (gains, preamp)
+        if force or self._applied != (gains, preamp, bass) or not self.eq.healthy():
+            self.eq.apply(gains, preamp, bass, rebuild=force)
+            self._applied = (gains, preamp, bass)
         self.eq.note_routed()
 
     def _run(self):
         while not self._quit.is_set():
             with self._lock:
-                enabled, gains, preamp = self._want
+                enabled, gains, preamp, bass = self._want
                 force, self._force = self._force, False
             try:
                 if enabled:
                     if not self._tripped:
-                        self._ensure(gains, preamp, force)
+                        self._ensure(gains, preamp, bass, force)
                 elif self._applied is not None or self.eq.is_active():
                     self.eq.remove()
                     self._applied = None

@@ -39,6 +39,7 @@ EFFECTS = [
     EffectInfo("candle", "Candle", False, 1, "Flicker", "An uneven flame flicker in your color.", per_zone=True),
     EffectInfo("audio", "Music", False, 1, "Sensitivity", "The lights pulse with the sound you are playing, in the color you pick.", per_zone=True,
                color_labels=("Color", "Loud color")),
+    EffectInfo("screen", "Screen", False, 0, "", "The lights follow the colors on your screen, left to right."),
 ]
 BY_ID = {e.id: e for e in EFFECTS}
 Color = tuple
@@ -125,7 +126,7 @@ class Clock:
         return clock
 
 
-def render(state, clock, audio=(0.0, 0.0, 0.0, 0.0)):
+def render(state, clock, audio=(0.0, 0.0, 0.0, 0.0), screen=((0, 0, 0),) * 4):
     """Return four (r, g, b) tuples (0-255 ints) for the moment `clock` shows.
 
     `clock` is a Clock, or a number of seconds. The first color of every
@@ -133,6 +134,7 @@ def render(state, clock, audio=(0.0, 0.0, 0.0, 0.0)):
     color) is shared (state.colors[1]).
 
     audio is (left, right, left_slow, right_slow) levels in 0..1.
+    screen is one color per zone, as sampled from the monitor.
     """
     if not isinstance(clock, Clock):
         clock = Clock.at(float(clock), state.speed)
@@ -178,6 +180,8 @@ def render(state, clock, audio=(0.0, 0.0, 0.0, 0.0)):
             level = clamp01(levels[z] * gain)
             color = lerp(mine[z], c2, level) if state.audio_blend else mine[z]
             out.append(scale(color, 0.08 + 0.92 * level))
+    elif eid == "screen":
+        out = list(screen)  # already one color per zone
     else:
         out = [(0, 0, 0)] * 4
 
