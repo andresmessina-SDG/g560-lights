@@ -1,4 +1,8 @@
-"""Loudness of whatever is playing, read from the PulseAudio monitor source."""
+"""Bass and treble of whatever is playing, per side, read from the PulseAudio monitor source.
+
+The Music effect puts the bass on the big rings and the treble on the small lights, left and right
+following their own channel, so a kick drum and a cymbal look different.
+"""
 
 import math
 import subprocess
@@ -6,7 +10,33 @@ import threading
 from array import array
 
 RATE = 16000
-CHUNK_FRAMES = 400  # 25 ms
+CHUNK_FRAMES = 160  # 10 ms: the lights see a sound within about 20 ms
+BASS_HZ = 150.0  # below: the big rings (two one-pole low-passes in a row, 12 dB/octave)
+TREBLE_HZ = 2000.0  # above: the small lights (what a one-pole low-pass leaves out)
+RELEASE_PER_SECOND = 0.0004  # how fast a level falls back after a hit (fraction left after 1 s)
+
+
+def _pole(hz):
+    return 1.0 - math.exp(-2 * math.pi * hz / RATE)
+
+
+def band_levels(samples, state):
+    """RMS of the bass and of the treble in `samples` (one channel, -32768..32767).
+
+    `state` holds the filters' memory between chunks: [low1, low2, low_t]."""
+    a_bass, a_treble = _pole(BASS_HZ), _pole(TREBLE_HZ)
+    low1, low2, low_t = state
+    bass_sum = treble_sum = 0.0
+    for x in samples:
+        low1 += a_bass * (x - low1)
+        low2 += a_bass * (low1 - low2)
+        low_t += a_treble * (x - low_t)
+        high = x - low_t
+        bass_sum += low2 * low2
+        treble_sum += high * high
+    state[:] = (low1, low2, low_t)
+    n = len(samples) or 1
+    return math.sqrt(bass_sum / n) / 32768.0, math.sqrt(treble_sum / n) / 32768.0
 
 
 def default_monitor():
@@ -49,7 +79,7 @@ class AudioMonitor:
             try:
                 self._proc = subprocess.Popen(
                     ["parec", "-d", source, "--format=s16le", "--rate=%d" % RATE,
-                     "--channels=2", "--latency-msec=40"],
+                     "--channels=2", "--latency-msec=15"],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 )
             except OSError:
@@ -73,28 +103,30 @@ class AudioMonitor:
         self._levels = (0.0, 0.0, 0.0, 0.0)
 
     def levels(self):
-        """(left, right, left_slow, right_slow), each 0..1."""
+        """(left bass, right bass, left treble, right treble), each 0..1."""
         return self._levels
 
     def _run(self, proc):
         size = CHUNK_FRAMES * 4
-        peak = [0.02, 0.02]
-        fast = [0.0, 0.0]
-        slow = [0.0, 0.0]
+        dt = CHUNK_FRAMES / float(RATE)
+        forget = 0.9993 ** (dt / 0.025)  # the auto-gain forgets a loud passage over about a minute
+        release = RELEASE_PER_SECOND ** dt
+        filters = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]  # per channel
+        peak = [0.02, 0.02, 0.02, 0.02]  # per output: left bass, right bass, left treble, right treble
+        shown = [0.0, 0.0, 0.0, 0.0]
         while True:
             data = proc.stdout.read(size)
             if len(data) < size:
                 break
             samples = array("h")
             samples.frombytes(data)
-            for ch in (0, 1):
-                chan = samples[ch::2]
-                rms = math.sqrt(sum(x * x for x in chan) / len(chan)) / 32768.0
-                # Auto-gain: follow the loudest recent level, forget it slowly.
-                peak[ch] = max(peak[ch] * 0.9993, rms, 0.01)
-                level = min(1.0, (rms / peak[ch]) ** 1.6)
-                fast[ch] = level if level > fast[ch] else fast[ch] * 0.80 + level * 0.20
-                slow[ch] = slow[ch] * 0.90 + fast[ch] * 0.10
-            self._levels = (fast[0], fast[1], slow[0], slow[1])
+            bands = [band_levels(samples[ch::2], filters[ch]) for ch in (0, 1)]
+            for i, rms in enumerate((bands[0][0], bands[1][0], bands[0][1], bands[1][1])):
+                # Auto-gain per band: follow the loudest recent level, forget it slowly, so quiet
+                # music and loud music both move the lights, and bass-light music still lights the rings.
+                peak[i] = max(peak[i] * forget, rms, 0.004)
+                level = min(1.0, (rms / peak[i]) ** 1.6)
+                shown[i] = level if level > shown[i] else shown[i] * release + level * (1 - release)
+            self._levels = tuple(shown)
         self._levels = (0.0, 0.0, 0.0, 0.0)
         proc.stdout.close()

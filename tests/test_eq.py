@@ -19,6 +19,9 @@ class FakeProcess:
     def master(self):
         return self.running_on
 
+    def graph(self):
+        return eq.GRAPH if self.running_on else None
+
     def start(self, master, text):
         self.stop()
         self.running_on, self.text = master, text
@@ -110,14 +113,24 @@ class CurveTests(unittest.TestCase):
 
     def test_no_preset_can_boost_past_0_db(self):
         for name, gains in eq.PRESETS.items():
-            self.assertLessEqual(max(gains) + eq.master_gain(gains), 1e-9, name)
+            for bass in (0.0, 6.0, 12.0):
+                peak = max(eq.response(gains, eq.PEAK_FREQS, bass))
+                self.assertLessEqual(peak + eq.master_gain(gains, bass=bass), 1e-9, (name, bass))
+
+    def test_overlapping_boosts_add_up_and_get_headroom_for_the_sum(self):
+        # Measured on PipeWire: "Bass boost" (sliders 8, 7, 5, 3, 1) peaks at +9.6 dB near 63 Hz.
+        bass_boost = eq.PRESETS["Bass boost"]
+        self.assertAlmostEqual(eq.response(bass_boost, [63])[0], 9.6, delta=0.1)
+        self.assertEqual(eq.headroom(bass_boost), -9.6)
 
     def test_cuts_do_not_lower_the_level(self):
         self.assertEqual(eq.master_gain(eq.PRESETS["Less bass"]), 0.0)
 
     def test_bass_boost_gets_its_own_headroom(self):
         self.assertEqual(eq.headroom([0] * 10, bass=8), -8)
-        self.assertEqual(eq.headroom([6, 0, 0, 0, 0, 0, 0, 0, 0, 0], bass=4), -10)
+        both = eq.headroom([6, 0, 0, 0, 0, 0, 0, 0, 0, 0], bass=4)
+        self.assertLess(both, -6)  # the shelf stacks on the 31 Hz boost
+        self.assertLessEqual(max(eq.response([6] + [0] * 9, eq.PEAK_FREQS, 4)) + both, 0)
         self.assertEqual(eq.params([0] * 10, bass=40)["bass:Gain"], eq.BASS_MAX_DB)
 
     def test_config_names_the_speakers_and_never_falls_back(self):
@@ -126,11 +139,16 @@ class CurveTests(unittest.TestCase):
         self.assertIn('"node.dont-fallback": true', text)
         self.assertIn('"node.linger": true', text)  # waits for unplugged speakers instead of giving up
 
-    def test_curve_passes_through_the_sliders(self):
-        gains = [0, 0, 6, 0, 0, -4, 0, 0, 0, 0]
-        got = eq.curve(gains, freqs=eq.UI_BANDS)
-        for want, have in zip(gains, got):
-            self.assertAlmostEqual(want, have, places=6)
+    def test_one_band_reaches_its_slider_at_its_centre(self):
+        got = eq.response([0, 0, 6, 0, 0, 0, 0, 0, 0, 0], [125, 1000])
+        self.assertAlmostEqual(got[0], 6, places=6)
+        self.assertAlmostEqual(got[1], 0, delta=0.1)
+
+    def test_bands_fade_out_beyond_the_ends(self):
+        # A peaking band falls back towards 0 dB away from its centre, also past the last slider.
+        got = eq.response([0] * 9 + [7], [16000, 20000])
+        self.assertAlmostEqual(got[0], 7, places=6)
+        self.assertLess(got[1], 5)
 
     def test_every_preset_is_valid(self):
         for name, gains in eq.PRESETS.items():
@@ -344,7 +362,7 @@ class FakeEq:
     def note_routed(self):
         pass
 
-    def apply(self, gains, preamp=0.0, bass=0.0, rebuild=False):
+    def apply(self, gains, preamp=0.0, bass=0.0, rebuild=False, loud=(0.0, 0.0), volume_db=0.0):
         if self.fail:
             raise eq.EqError(self.fail)
         self.applied.append((tuple(gains), preamp))
@@ -353,6 +371,11 @@ class FakeEq:
     def remove(self):
         self.removed += 1
         self.is_healthy = self.active = False
+
+    levels = (-20.0, 0.0)  # (equalizer, speakers) volume in dB
+
+    def levels_db(self):
+        return self.levels
 
 
 class ServiceLogicTests(unittest.TestCase):
@@ -484,6 +507,66 @@ class ServiceLogicTests(unittest.TestCase):
         svc.set(False, self.GAINS)
         self.cycle(svc)
         self.assertEqual(self.fake.removed, 1)
+
+
+class LoudnessTests(unittest.TestCase):
+    def test_nothing_added_at_full_volume(self):
+        self.assertEqual(eq.loudness(0.0), (0.0, 0.0))
+        self.assertEqual(eq.loudness(eq.LOUD_FROM_DB), (0.0, 0.0))
+
+    def test_more_bass_than_treble_as_the_volume_goes_down_and_capped(self):
+        bass, treble = eq.loudness(-31.0)  # 21 dB below where it starts
+        self.assertEqual((bass, treble), (4.0, 1.0))
+        self.assertEqual(eq.loudness(-200.0), (eq.LOUD_BASS_MAX, eq.LOUD_TREBLE_MAX))
+
+    def test_boost_covered_by_the_lowered_volume_needs_no_headroom(self):
+        loud = eq.loudness(-40.0)
+        self.assertEqual(eq.master_gain([0] * 10, loud=loud, volume_db=-40.0), 0.0)
+
+    def test_boost_the_volume_does_not_cover_is_taken_back(self):
+        # the speakers turned down instead of the equalizer: the boost itself must not clip
+        loud = (8.0, 0.0)
+        self.assertLessEqual(eq.master_gain([0] * 10, loud=loud, volume_db=0.0), -7.9)
+        peak = max(eq.response([0] * 10, eq.PEAK_FREQS, loud=loud))
+        self.assertLessEqual(peak + eq.master_gain([0] * 10, loud=loud, volume_db=0.0), 1e-9)
+
+    def test_the_filter_gets_the_loudness_controls(self):
+        p = eq.params([0] * 10, loud=(4.0, 1.0), volume_db=-30.0)
+        self.assertEqual((p["loud_low:Gain"], p["loud_high:Gain"]), (4.0, 1.0))
+        text = eq.filter_config("x", p)
+        self.assertIn('"label": "bq_highshelf"', text)
+
+    def test_an_older_running_filter_is_rebuilt(self):
+        class OldProcess:
+            def master(self):
+                return "spk"
+
+            def graph(self):
+                return None  # started by a version before the loudness filters
+
+        e = eq.PipeWireEq(master="spk", process=OldProcess(), run=lambda *a: "[]")
+        self.assertFalse(e.healthy())
+
+
+class LoudnessServiceTests(unittest.TestCase):
+    GAINS = ServiceLogicTests.GAINS
+    make, cycle = ServiceLogicTests.make, ServiceLogicTests.cycle
+
+    def test_volume_change_resends_with_loudness_on(self):
+        svc = self.make()
+        svc.set(True, self.GAINS, 0.0, loudness=True)
+        self.fake.levels = (-20.0, 0.0)
+        self.cycle(svc)
+        self.fake.levels = (-40.0, 0.0)  # volume key down
+        self.cycle(svc)
+        self.assertEqual(len(self.fake.applied), 2)
+
+    def test_volume_change_ignored_with_loudness_off(self):
+        svc = self.make()
+        self.cycle(svc)
+        self.fake.levels = (-40.0, 0.0)
+        self.cycle(svc)
+        self.assertEqual(len(self.fake.applied), 1)
 
 
 class ServiceTests(unittest.TestCase):

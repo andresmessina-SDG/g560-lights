@@ -2,7 +2,7 @@
 
 from gi.repository import Adw, GLib, Gtk
 
-from . import config, effects
+from . import config, effects, theme
 
 
 class ProfilesPage(Gtk.Box):
@@ -44,6 +44,7 @@ class ProfilesPage(Gtk.Box):
             sound = "equalizer on" if profile["eq"]["enabled"] else "equalizer off"
             light = effects.BY_ID[profile["effect"]].label if profile["power"] else "Lights off"
             row = Adw.ActionRow(title=GLib.markup_escape_text(name), subtitle="%s, %s" % (light, sound))
+            row.add_prefix(self._lights_of(profile))
             apply = Gtk.Button(label="Apply", valign=Gtk.Align.CENTER)
             apply.connect("clicked", lambda *_, n=name: self.apply(n))
             delete = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Delete")
@@ -53,6 +54,15 @@ class ProfilesPage(Gtk.Box):
             row.add_suffix(delete)
             self.group.add(row)
             self.rows[name] = row
+
+    @staticmethod
+    def _lights_of(profile):
+        """The profile's lights, as a tiny pair of speakers."""
+        look = config.State.from_dict(profile)
+        colors = theme.sample_frame(look, look.effect, 1.3) if look.power else [(0, 0, 0)] * 4
+        art = Gtk.DrawingArea(content_width=104, content_height=52, valign=Gtk.Align.CENTER)
+        art.set_draw_func(lambda _a, cr, w, h: theme.draw_mini_speakers(cr, w, h, colors))
+        return art
 
     def save(self):
         name = self.name.get_text().strip()

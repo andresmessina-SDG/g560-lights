@@ -14,33 +14,21 @@ import gi  # noqa: E402
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 import cairo  # noqa: E402
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gio, GLib, Gtk, Pango  # noqa: E402
 
-from . import APP_ID, __version__, config, effects  # noqa: E402
-from .device import ZONE_LEFT_FRONT, ZONE_LEFT_REAR, ZONE_NAMES, ZONE_RIGHT_FRONT, ZONE_RIGHT_REAR  # noqa: E402
+from . import APP_ID, __version__, config, effects, theme  # noqa: E402
+from .device import AWAY, ZONE_LEFT_FRONT, ZONE_LEFT_REAR, ZONE_NAMES, ZONE_RIGHT_FRONT, ZONE_RIGHT_REAR  # noqa: E402
 from .engine import Engine, NullSpeakers  # noqa: E402
 from .eq import EqService, NullEqService, PipeWireEq  # noqa: E402
 from .eq_page import EqPage  # noqa: E402
 from .profiles_page import ProfilesPage  # noqa: E402
-from .settings_page import SettingsPage  # noqa: E402
+from .settings_page import STARTUP_LABELS, SettingsPage  # noqa: E402
 
 PRESETS = [
     "ff0000", "ff6a00", "ffb000", "ffee00", "7cff00", "00ff4c", "00ffc8",
     "00e5ff", "0050ff", "7a1cff", "ff00d4", "ff4d94", "ffd9a0", "ffffff",
 ]
 
-CSS = b"""
-.preview { background: #15161a; border-radius: 14px; }
-.chip { padding: 6px 14px; border-radius: 999px; min-height: 0; }
-.chip:checked { background: @accent_bg_color; color: @accent_fg_color; }
-.status-card { background: alpha(@warning_bg_color, 0.25); border-radius: 12px; padding: 10px 14px; }
-.value-label { min-width: 34px; }
-/* the buttons in our grids highlight themselves: no second box from the grid cell */
-flowboxchild:hover, flowboxchild:active { background: none; }
-.sidebar { background: alpha(black, 0.28); }
-.sidebar row { padding: 12px 14px; border-radius: 10px; margin: 2px 8px; }
-.sidebar row:selected { background: alpha(@accent_bg_color, 0.28); }
-"""
 
 def rgb01(color):
     return tuple(c / 255.0 for c in color)
@@ -198,9 +186,8 @@ class SpeakerPreview(Gtk.DrawingArea):
     def __init__(self, app_window):
         super().__init__()
         self.win = app_window
-        self.set_content_height(300)
+        self.set_content_height(372)
         self.set_hexpand(True)
-        self.add_css_class("preview")
         self.set_draw_func(self._draw)
         self.hit = {}  # zone -> test(x, y) in widget coordinates
         self._fabric = _fabric_tile()
@@ -316,14 +303,12 @@ class SpeakerPreview(Gtk.DrawingArea):
         cr.restore()
 
     def _draw(self, _area, cr, w, h):
-        colors = self.win.engine.preview(self.win.state)
-        if not self.win.state.power:
-            colors = [(0, 0, 0)] * 4
+        colors = self.win.live_colors()
         editing = self.win.editing_zone()
         self.hit = {}
-        r = min(82.0, w * 0.11)
+        r = min(96.0, w * 0.11)
         label_space = 44
-        cy = (h - label_space) / 2.0 + 4
+        cy = (h - label_space) / 2.0 + 20  # room above for the whole halo: it must not be cut off
         base_y = cy + r
         left_x, right_x = w * 0.3, w * 0.7
 
@@ -339,10 +324,10 @@ class SpeakerPreview(Gtk.DrawingArea):
                 math.hypot(x - c[0], y - c[1]) > 0.98 * rr and self._inside(o, x, y))
             self.hit[ring_zone] = lambda x, y, c=(cx, cy), rr=r: math.hypot(x - c[0], y - c[1]) <= 1.14 * rr
 
-        cr.set_source_rgba(1, 1, 1, 0.42)
-        cr.select_font_face("sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-        cr.set_font_size(11)
-        for text, cx in (("LEFT", left_x), ("RIGHT", right_x)):
+        cr.set_source_rgba(1, 1, 1, 0.45)
+        cr.select_font_face("Inter Display", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(12.5)
+        for text, cx in (("Left", left_x), ("Right", right_x)):
             ext = cr.text_extents(text)
             cr.move_to(cx - ext.width / 2, base_y + self.LABEL_GAP)
             cr.show_text(text)
@@ -368,6 +353,55 @@ class SpeakerPreview(Gtk.DrawingArea):
                 return
 
 
+class EffectTile(Gtk.ToggleButton):
+    """An effect to pick: a tiny pair of speakers showing it in your colors, and its name."""
+
+    def __init__(self, win, info):
+        super().__init__()
+        self.win, self.info = win, info
+        self.add_css_class("tile")
+        self.hovered = False
+        self.t = None  # None: show its best moment, standing still
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_top(10)
+        box.set_margin_bottom(10)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+        self.art = Gtk.DrawingArea(content_height=58)
+        self.art.set_draw_func(self._draw)
+        box.append(self.art)
+        name = Gtk.Label(label=info.label, xalign=0)
+        name.add_css_class("tile-name")
+        box.append(name)
+        where = Gtk.Label(label="On the speakers" if info.hardware else "From this app", xalign=0)
+        where.add_css_class("tile-where")
+        box.append(where)
+        self.set_child(box)
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", lambda *_: setattr(self, "hovered", True))
+        motion.connect("leave", lambda *_: setattr(self, "hovered", False))
+        self.add_controller(motion)
+
+    def animating(self):
+        return self.get_active() or self.hovered
+
+    def advance(self, dt):
+        if self.t is None:  # start moving from the still picture
+            self.t = theme.best_moment(self.win.state, self.info.id)
+        self.t += dt
+        self.art.queue_draw()
+
+    def still(self):
+        """Back to the still picture (your colors or speed changed, or it stopped animating)."""
+        self.t = None
+        self.art.queue_draw()
+
+    def _draw(self, _area, cr, w, h):
+        t = self.t if self.t is not None else theme.best_moment(self.win.state, self.info.id)
+        theme.draw_mini_speakers(cr, w, h, theme.sample_frame(self.win.state, self.info.id, t))
+
+
+
 # --------------------------------------------------------------------------
 # Window
 # --------------------------------------------------------------------------
@@ -385,12 +419,15 @@ class MainWindow(Adw.ApplicationWindow):
         self._building = True
         self._save_id = 0
         self._tick_id = 0
+        self._last_tick = None
+        self._live = None
         self.set_default_size(1280, 760)  # wide enough for two columns
         self.set_icon_name("g560-lights")
 
         self.connect("close-request", self._on_close)
         self.connect("notify::visible", lambda *_: self._sync_timer())
         self._build()
+        app.theme.listeners.append(self.eq_page.curve.queue_draw)  # its line is drawn in the accent
         self._building = False
         self._refresh()
         self.engine.update(self.state)
@@ -398,9 +435,6 @@ class MainWindow(Adw.ApplicationWindow):
     # ---- construction -----------------------------------------------------
     def _build(self):
         header = Adw.HeaderBar()
-        self.power_btn = Gtk.ToggleButton(icon_name="system-shutdown-symbolic", tooltip_text="Speaker lights on / off")
-        self.power_btn.connect("toggled", self._on_power)
-        header.pack_start(self.power_btn)
         menu = Gio.Menu()
         menu.append("About G560 Hub", "app.about")
         menu.append("Quit", "app.quit")
@@ -443,25 +477,40 @@ class MainWindow(Adw.ApplicationWindow):
         self.stack = Gtk.Stack(hexpand=True, vexpand=True)
         self.sidebar = Gtk.ListBox()
         self.sidebar.add_css_class("navigation-sidebar")
-        self.sidebar.set_size_request(190, -1)
         self.pages = []
+        self.nav_notes = {}  # page -> the line under its name: what it holds right now
         for name, label, icon, child, width in (
                 ("lights", "Lighting", "display-brightness-symbolic", page, 1100),
-                ("eq", "Sound", "audio-volume-high-symbolic", self.eq_page, 760),
+                ("eq", "Sound", "audio-volume-high-symbolic", self.eq_page, 960),
                 ("profiles", "Profiles", "view-list-symbolic", self.profiles_page, 640),
                 ("settings", "Settings", "emblem-system-symbolic", self.settings_page, 640)):
             self.stack.add_named(self._scrolled(child, width), name)
             row = Gtk.Box(spacing=12)
-            row.append(Gtk.Image(icon_name=icon))
-            row.append(Gtk.Label(label=label, xalign=0))
+            tile = Gtk.CenterBox(valign=Gtk.Align.CENTER)  # centres the icon without asking for space
+            tile.add_css_class("nav-icon")
+            tile.set_center_widget(Gtk.Image(icon_name=icon))
+            row.append(tile)
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+            title = Gtk.Label(label=label, xalign=0)
+            title.add_css_class("nav-title")
+            note = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=20)
+            note.add_css_class("nav-note")
+            text.append(title)
+            text.append(note)
+            row.append(text)
+            self.nav_notes[name] = note
             self.sidebar.append(row)
             self.pages.append(name)
         self.sidebar.connect("row-selected", self._on_nav)
         self.sidebar.select_row(self.sidebar.get_row_at_index(0))
 
-        side = Gtk.Box()
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         side.add_css_class("sidebar")
+        side.set_size_request(220, -1)
+        side.set_hexpand(False)  # its own fixed width: what is inside must not widen it
+        side.append(self._build_device_card())
         side.append(self.sidebar)
+        self._update_nav()
         body = Gtk.Box()
         body.append(side)
         body.append(self.stack)
@@ -470,7 +519,67 @@ class MainWindow(Adw.ApplicationWindow):
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         outer.append(header)
         outer.append(body)
-        self.set_content(outer)
+        # The room: the speakers' light glows behind everything, header and sidebar included.
+        self.glow = theme.Glow()
+        room = Gtk.Overlay(child=self.glow)
+        room.add_overlay(outer)
+        room.set_measure_overlay(outer, True)
+        room.add_css_class("room")
+        self.set_content(room)
+
+    def _build_device_card(self):
+        """The speakers themselves: in their live colors, whether they answer, and the lights' power."""
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.add_css_class("device-card")
+        self.device_art = Gtk.DrawingArea(content_height=74)
+        self.device_art.set_draw_func(lambda _a, cr, w, h: theme.draw_mini_speakers(cr, w, h, self.live_colors()))
+        card.append(self.device_art)
+        line = Gtk.Box(spacing=8)
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER)
+        name = Gtk.Label(label="G560", xalign=0)
+        name.add_css_class("device-name")
+        text.append(name)
+        link = Gtk.Box(spacing=6)
+        self.link_dot = Gtk.Box(valign=Gtk.Align.CENTER)
+        self.link_dot.add_css_class("link-dot")
+        self.link_label = Gtk.Label(label="Looking for the speakers\u2026", xalign=0)
+        self.link_label.add_css_class("nav-note")
+        link.append(self.link_dot)
+        link.append(self.link_label)
+        text.append(link)
+        line.append(text)
+        self.power_btn = Gtk.ToggleButton(icon_name="system-shutdown-symbolic", tooltip_text="Lights on or off",
+                                          valign=Gtk.Align.CENTER)
+        self.power_btn.add_css_class("power")
+        self.power_btn.connect("toggled", self._on_power)
+        line.append(self.power_btn)
+        card.append(line)
+        self._connected = None
+        return card
+
+    def _show_connected(self, connected):
+        if connected == self._connected:
+            return
+        self._connected = connected
+        self.link_label.set_label("Connected" if connected else "Off or asleep")
+        self.link_dot.remove_css_class("away" if connected else "on")
+        self.link_dot.add_css_class("on" if connected else "away")
+        self.link_dot.get_parent().set_tooltip_text(None if connected else AWAY)
+
+    def _update_nav(self):
+        """The line under each page's name says what it holds now."""
+        s = self.state
+        self.nav_notes["lights"].set_label(effects.BY_ID[s.effect].label if s.power else "Lights off")
+        if s.eq_enabled:
+            current = self.eq_page.current_selection()
+            self.nav_notes["eq"].set_label("Equalizer on, %s" % (current[1] if current else "custom"))
+        else:
+            self.nav_notes["eq"].set_label("Equalizer off")
+        count = len(s.profiles)
+        self.nav_notes["profiles"].set_label("%d saved" % count if count else "None saved yet")
+        index = config.STARTUP_LOOKS.index(s.startup)
+        look = s.startup_name if s.startup == "custom" and s.startup_name else STARTUP_LABELS[index]
+        self.nav_notes["settings"].set_label("Start-up: %s" % look)
 
     def _stack_when_narrow(self, columns):
         self.set_size_request(360, 300)  # required for breakpoints
@@ -500,12 +609,14 @@ class MainWindow(Adw.ApplicationWindow):
         self.slot = 0
         self._refresh()
         self.eq_page.refresh()
-        self.app.eqsvc.set(self.state.eq_enabled, self.state.eq_gains, self.state.eq_preamp, self.state.bass)
+        self.app.eqsvc.set(self.state.eq_enabled, self.state.eq_gains, self.state.eq_preamp, self.state.bass,
+                            loudness=self.state.eq_loudness)
         self._changed()
         self._sync_timer()
 
     def _eq_changed(self):
-        self.app.eqsvc.set(self.state.eq_enabled, self.state.eq_gains, self.state.eq_preamp, self.state.bass)
+        self.app.eqsvc.set(self.state.eq_enabled, self.state.eq_gains, self.state.eq_preamp, self.state.bass,
+                            loudness=self.state.eq_loudness)
         self._changed(push=False)
 
     def _build_effects(self):
@@ -513,13 +624,12 @@ class MainWindow(Adw.ApplicationWindow):
         title = Gtk.Label(label="Effect", xalign=0)
         title.add_css_class("heading")
         box.append(title)
-        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=4,
-                           min_children_per_line=2, column_spacing=8, row_spacing=8, homogeneous=True)
+        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3,
+                           min_children_per_line=2, column_spacing=10, row_spacing=10, homogeneous=True)
         self.chips = {}
         group = None
         for info in effects.EFFECTS:
-            chip = Gtk.ToggleButton(label=info.label)
-            chip.add_css_class("chip")
+            chip = EffectTile(self, info)
             if group is None:
                 group = chip
             else:
@@ -719,6 +829,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.brightness.set_value(s.brightness)
         self.brightness_val.set_label(str(s.brightness))
         self._refresh_recent()
+        for tile in self.chips.values():  # they show the effects in your colors
+            if not tile.animating():
+                tile.still()
         self._building = was
 
     def _refresh_recent(self):
@@ -733,6 +846,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _changed(self, push=True):
         if self._building:
             return
+        self._update_nav()
         if push:
             self.engine.update(self.state)
         if self._save_id:
@@ -863,6 +977,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def show_status(self, ok, message):
         self.status.set_label(message)
+        (self.status_box.add_css_class if message == AWAY else self.status_box.remove_css_class)("away-card")
         self.status_rev.set_reveal_child(not ok)
 
     # ---- preview timer / closing -----------------------------------------
@@ -875,8 +990,35 @@ class MainWindow(Adw.ApplicationWindow):
             self._tick_id = 0
 
     def _tick(self):
+        now = GLib.get_monotonic_time() / 1e6
+        dt, self._last_tick = min(0.1, now - (self._last_tick or now)), now
+        colors = self.live_colors(fresh=True)
         self.preview.queue_draw()
+        self.device_art.queue_draw()
+        self._show_connected(bool(self.engine.device.is_open))
+        # the room glow: each side takes the stronger of its two lights
+        left = tuple(max(a, b) for a, b in zip(colors[ZONE_LEFT_REAR], colors[ZONE_LEFT_FRONT]))
+        right = tuple(max(a, b) for a, b in zip(colors[ZONE_RIGHT_REAR], colors[ZONE_RIGHT_FRONT]))
+        self.glow.show(left, right)
+        if not self.state.power:
+            self.app.theme.follow(None)
+        elif effects.BY_ID[self.state.effect].colors:  # the color you picked
+            self.app.theme.follow(theme.light_hue(self.state.zone_colors))
+        else:  # rainbow effects: drift with the lights, calmly (each change restyles the window)
+            hue = theme.light_hue(colors)
+            if hue:
+                self.app.theme.follow(hue, delay=2.0)
+        moving = Gtk.Settings.get_default().get_property("gtk-enable-animations")
+        for tile in self.chips.values():
+            if moving and tile.animating():
+                tile.advance(dt)
         return True
+
+    def live_colors(self, fresh=False):
+        """The four colors the lights show now (black while they are off)."""
+        if fresh or self._live is None:
+            self._live = self.engine.preview(self.state) if self.state.power else [(0, 0, 0)] * 4
+        return self._live
 
     def _on_close(self, _win):
         info = effects.BY_ID[self.state.effect]
@@ -940,13 +1082,7 @@ class App(Adw.Application):
     def do_startup(self):
         Adw.Application.do_startup(self)
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
-        provider = Gtk.CssProvider()
-        try:
-            provider.load_from_data(CSS)
-        except TypeError:
-            provider.load_from_data(CSS, -1)
-        Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.theme = theme.Theme()
 
         for name, handler in (("about", self._about), ("quit", lambda *_: self._quit())):
             action = Gio.SimpleAction.new(name, None)
@@ -959,7 +1095,7 @@ class App(Adw.Application):
             self.win = MainWindow(self)
             self.engine.start(self.win.state)
             self.eqsvc.start(self.win.state.eq_enabled, self.win.state.eq_gains, self.win.state.eq_preamp,
-                             self.win.state.bass)
+                             self.win.state.bass, loudness=self.win.state.eq_loudness)
             if self.tab:
                 self.win.show_tab(self.tab)
             if self.background:

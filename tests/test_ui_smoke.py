@@ -271,6 +271,45 @@ class UiSmoke(unittest.TestCase):
 
         self.assertEqual(self.run_app(script)["seen"], ["lights", "eq", "profiles", "settings"])
 
+    def test_the_sidebar_says_what_each_page_holds(self):
+        def script(win, out):
+            win.chips["candle"].set_active(True)
+            out["lights"] = win.nav_notes["lights"].get_label()
+            win.power_btn.set_active(False)
+            out["off"] = win.nav_notes["lights"].get_label()
+            win.power_btn.set_active(True)
+            win.eq_page.chips["Rock"].set_active(True)
+            out["eq"] = win.nav_notes["eq"].get_label()
+            win.profiles_page.name.set_text("Night")
+            win.profiles_page.save()
+            out["profiles"] = win.nav_notes["profiles"].get_label()
+            out["link"] = win.link_label.get_label()  # the dry run's stand-in speakers are always there
+
+        out = self.run_app(script)
+        self.assertEqual(out["lights"], "Candle")
+        self.assertEqual(out["off"], "Lights off")
+        self.assertEqual(out["eq"], "Equalizer on, Rock")
+        self.assertEqual(out["profiles"], "1 saved")
+        self.assertEqual(out["link"], "Connected")
+
+    def test_speakers_away_is_calm_not_an_error(self):
+        from g560_lights import device, eq
+
+        def script(win, out):
+            win.show_status(False, device.AWAY)
+            out["lights_calm"] = win.status_box.has_css_class("away-card")
+            win.state.eq_enabled = True
+            win.eq_page.show_status(False, eq.EqService.AWAY)
+            out["eq_calm"] = win.eq_page.warning_box.has_css_class("away-card")
+            out["eq_buttons"] = (win.eq_page.reconnect_btn.get_visible(), win.eq_page.off_btn.get_visible())
+            win.eq_page.show_status(False, "The audio server did not answer")  # a real problem
+            out["eq_problem"] = (win.eq_page.warning_box.has_css_class("away-card"), win.eq_page.reconnect_btn.get_visible())
+
+        out = self.run_app(script)
+        self.assertTrue(out["lights_calm"] and out["eq_calm"])
+        self.assertEqual(out["eq_buttons"], (False, False))  # nothing to do but wait
+        self.assertEqual(out["eq_problem"], (False, True))
+
     def test_every_page_fits_a_half_screen_tile(self):
         from gi.repository import Gtk
 

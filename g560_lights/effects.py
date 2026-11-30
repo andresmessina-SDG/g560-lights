@@ -37,7 +37,7 @@ EFFECTS = [
     EffectInfo("fade", "Gradient", False, 2, "Speed", "Blends smoothly back and forth between two colors.", per_zone=True, color_labels=("From", "To")),
     EffectInfo("strobe", "Flash", False, 1, "Speed", "The big and small lights flash in turn. Flashing lights: take care if you are sensitive to them.", per_zone=True),
     EffectInfo("candle", "Candle", False, 1, "Flicker", "An uneven flame flicker in your color.", per_zone=True),
-    EffectInfo("audio", "Music", False, 1, "Sensitivity", "The lights pulse with the sound you are playing, in the color you pick.", per_zone=True,
+    EffectInfo("audio", "Music", False, 1, "Sensitivity", "Bass pulses the big rings and treble the small lights, each side with its own channel, in the color you pick.", per_zone=True,
                color_labels=("Color", "Loud color")),
     EffectInfo("screen", "Screen", False, 0, "", "The lights follow the colors on your screen, left to right."),
 ]
@@ -133,7 +133,7 @@ def render(state, clock, audio=(0.0, 0.0, 0.0, 0.0), screen=((0, 0, 0),) * 4):
     effect is per light (state.zone_colors); the second (gradient end, loud
     color) is shared (state.colors[1]).
 
-    audio is (left, right, left_slow, right_slow) levels in 0..1.
+    audio is (left bass, right bass, left treble, right treble) levels in 0..1.
     screen is one color per zone, as sampled from the monitor.
     """
     if not isinstance(clock, Clock):
@@ -172,9 +172,9 @@ def render(state, clock, audio=(0.0, 0.0, 0.0, 0.0), screen=((0, 0, 0),) * 4):
             )
             out.append(scale(mine[z], clamp01(v)))
     elif eid == "audio":
-        left, right, left_slow, right_slow = audio
+        bass_l, bass_r, treble_l, treble_r = audio
         gain = 0.5 + speed / 50.0
-        levels = {2: left, 3: right, 0: left_slow, 1: right_slow}
+        levels = {2: bass_l, 3: bass_r, 0: treble_l, 1: treble_r}  # big rings: bass; small lights: treble
         out = []
         for z in range(4):
             level = clamp01(levels[z] * gain)

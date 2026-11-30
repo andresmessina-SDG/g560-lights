@@ -10,6 +10,7 @@ The service below also watches for the speakers or the audio server going away, 
 the filter, and moves apps back onto it.
 """
 
+import cmath
 import json
 import math
 import os
@@ -24,7 +25,17 @@ DESCRIPTION = "G560 EQ"  # the system saves the volume under this name
 G560_MATCH = "G560"  # in the sink's name (USB) or description (Bluetooth)
 BASS_HZ = 100.0
 BASS_MAX_DB = 12.0
+BASS_Q = 0.7
 BAND_Q = 1.41  # about one octave per band
+RATE = 48000.0  # the audio server's sample rate, for the filter maths
+
+# Loudness: at low volume the ear hears less bass (and a little less treble) than the music has
+# (ISO 226 equal-loudness contours), so the filter adds some back as the volume goes down.
+LOUD_LOW_HZ, LOUD_HIGH_HZ = 100.0, 10000.0
+LOUD_FROM_DB = -10.0  # listening level (dB below full volume) where it starts
+LOUD_BASS_PER_DB, LOUD_TREBLE_PER_DB = 0.2, 0.05
+LOUD_BASS_MAX, LOUD_TREBLE_MAX = 10.0, 3.0
+GRAPH = 2  # bump when the filter graph changes: a running filter with an older graph is rebuilt
 START_TIMEOUT = 5.0
 
 # The 10 sliders: one peaking filter each, at octave centres.
@@ -59,51 +70,91 @@ def clamp_gains(gains):
     return tuple(max(-MAX_DB, min(MAX_DB, float(g))) for g in gains)
 
 
-def curve(ui_gains, freqs):
-    """dB at each of `freqs`, interpolating the sliders along log frequency (for drawing)."""
-    xs = [math.log2(f) for f in UI_BANDS]
-    out = []
-    for f in freqs:
-        x = math.log2(f)
-        if x <= xs[0]:
-            out.append(ui_gains[0])
-        elif x >= xs[-1]:
-            out.append(ui_gains[-1])
-        else:
-            i = max(j for j in range(len(xs) - 1) if xs[j] <= x)
-            k = (x - xs[i]) / (xs[i + 1] - xs[i])
-            k = 0.5 - 0.5 * math.cos(math.pi * k)  # smooth, no corners at the sliders
-            out.append(ui_gains[i] + (ui_gains[i + 1] - ui_gains[i]) * k)
-    return out
-
-
 def clamp_bass(bass):
     return max(0.0, min(BASS_MAX_DB, float(bass)))
 
 
-def headroom(ui_gains, bass=0.0):
-    """dB the whole signal is lowered by, so the largest boost cannot clip."""
-    gains = clamp_gains(ui_gains)
-    peak = max(0.0, max(gains))
-    if clamp_bass(bass):  # the bass shelf stacks on the lowest bands
-        peak = max(peak, clamp_bass(bass) + max(gains[:3]))
-    return -peak
+def _peaking(f0, gain, q):
+    """Biquad coefficients (b, a), as PipeWire's bq_peaking computes them (RBJ cookbook)."""
+    A, w0 = 10 ** (gain / 40.0), 2 * math.pi * f0 / RATE
+    alpha, c = math.sin(w0) / (2 * q), math.cos(w0)
+    return (1 + alpha * A, -2 * c, 1 - alpha * A), (1 + alpha / A, -2 * c, 1 - alpha / A)
+
+
+def _lowshelf(f0, gain, q):
+    """Biquad coefficients (b, a), as PipeWire's bq_lowshelf computes them (RBJ cookbook)."""
+    A, w0 = 10 ** (gain / 40.0), 2 * math.pi * f0 / RATE
+    alpha, c = math.sin(w0) / (2 * q), math.cos(w0)
+    k = 2 * math.sqrt(A) * alpha
+    return ((A * ((A + 1) - (A - 1) * c + k), 2 * A * ((A - 1) - (A + 1) * c), A * ((A + 1) - (A - 1) * c - k)),
+            ((A + 1) + (A - 1) * c + k, -2 * ((A - 1) + (A + 1) * c), (A + 1) + (A - 1) * c - k))
+
+
+def _highshelf(f0, gain, q):
+    """Biquad coefficients (b, a), as PipeWire's bq_highshelf computes them (RBJ cookbook)."""
+    A, w0 = 10 ** (gain / 40.0), 2 * math.pi * f0 / RATE
+    alpha, c = math.sin(w0) / (2 * q), math.cos(w0)
+    k = 2 * math.sqrt(A) * alpha
+    return ((A * ((A + 1) + (A - 1) * c + k), -2 * A * ((A - 1) + (A + 1) * c), A * ((A + 1) + (A - 1) * c - k)),
+            ((A + 1) - (A - 1) * c + k, 2 * ((A - 1) - (A + 1) * c), (A + 1) - (A - 1) * c - k))
+
+
+def loudness(level_db):
+    """(bass dB, treble dB) to add when listening `level_db` below full volume, in 0.5 dB steps."""
+    quieter = max(0.0, LOUD_FROM_DB - level_db)
+    step = lambda v: round(v * 2) / 2.0
+    return (step(min(LOUD_BASS_MAX, quieter * LOUD_BASS_PER_DB)), step(min(LOUD_TREBLE_MAX, quieter * LOUD_TREBLE_PER_DB)))
+
+
+def response(ui_gains, freqs, bass=0.0, loud=(0.0, 0.0)):
+    """dB the filter changes each of `freqs` by, before the overall level. The same maths the
+    audio server runs, so neighbouring bands add up where they overlap, as they do in the sound."""
+    filters = [_peaking(f0, g, BAND_Q) for f0, g in zip(UI_BANDS, clamp_gains(ui_gains)) if g]
+    if clamp_bass(bass):
+        filters.append(_lowshelf(BASS_HZ, clamp_bass(bass), BASS_Q))
+    if loud[0]:
+        filters.append(_lowshelf(LOUD_LOW_HZ, loud[0], 0.7))
+    if loud[1]:
+        filters.append(_highshelf(LOUD_HIGH_HZ, loud[1], 0.7))
+    out = []
+    for f in freqs:
+        z = cmath.exp(-2j * math.pi * f / RATE)
+        out.append(sum(20 * math.log10(abs((b[0] + b[1] * z + b[2] * z * z) / (a[0] + a[1] * z + a[2] * z * z)))
+                       for b, a in filters))
+    return out
+
+
+# Where the largest boost is looked for: 10 Hz to 20 kHz in 1/24 octave steps, and every band centre.
+PEAK_FREQS = tuple(10 * 2 ** (i / 24.0) for i in range(265)) + UI_BANDS
+
+
+def headroom(ui_gains, bass=0.0, loud=(0.0, 0.0), volume_db=0.0):
+    """dB the whole signal is lowered by, so the filter's largest boost cannot clip.
+
+    The loudness boost only comes with the volume turned down, and the equalizer's own volume
+    (`volume_db`) lowers the signal before it reaches the speakers: only what that does not
+    already cover is taken back."""
+    peak = max(0.0, max(response(ui_gains, PEAK_FREQS, bass)))
+    if any(loud):
+        peak = max(peak, max(response(ui_gains, PEAK_FREQS, bass, loud)) + min(0.0, volume_db))
+    return -math.ceil(round(peak * 10, 6)) / 10.0  # rounded up to 0.1 dB: a little margin between the steps
 
 
 def clamp_preamp(preamp):
     return max(-PREAMP_DB, min(PREAMP_DB, float(preamp)))
 
 
-def master_gain(ui_gains, preamp=0.0, bass=0.0):
+def master_gain(ui_gains, preamp=0.0, bass=0.0, loud=(0.0, 0.0), volume_db=0.0):
     """Overall level change in dB: the automatic headroom plus the user's preamp."""
-    return max(-24.0, min(24.0, headroom(ui_gains, bass) + clamp_preamp(preamp)))
+    return max(-24.0, min(24.0, headroom(ui_gains, bass, loud, volume_db) + clamp_preamp(preamp)))
 
 
-def params(ui_gains, preamp=0.0, bass=0.0):
+def params(ui_gains, preamp=0.0, bass=0.0, loud=(0.0, 0.0), volume_db=0.0):
     """{filter control name: value} for the running filter."""
     out = {"band%d:Gain" % i: round(g, 2) for i, g in enumerate(clamp_gains(ui_gains))}
     out["bass:Gain"] = round(clamp_bass(bass), 2)
-    out["level:Mult"] = round(10 ** (master_gain(ui_gains, preamp, bass) / 20.0), 5)
+    out["loud_low:Gain"], out["loud_high:Gain"] = float(loud[0]), float(loud[1])
+    out["level:Mult"] = round(10 ** (master_gain(ui_gains, preamp, bass, loud, volume_db) / 20.0), 5)
     return out
 
 
@@ -114,7 +165,9 @@ def filter_config(master, values):
 
     nodes = [node("band%d" % i, "bq_peaking", {"Freq": float(f), "Q": BAND_Q, "Gain": values["band%d:Gain" % i]})
              for i, f in enumerate(UI_BANDS)]
-    nodes.append(node("bass", "bq_lowshelf", {"Freq": BASS_HZ, "Q": 0.7, "Gain": values["bass:Gain"]}))
+    nodes.append(node("bass", "bq_lowshelf", {"Freq": BASS_HZ, "Q": BASS_Q, "Gain": values["bass:Gain"]}))
+    nodes.append(node("loud_low", "bq_lowshelf", {"Freq": LOUD_LOW_HZ, "Q": 0.7, "Gain": values["loud_low:Gain"]}))
+    nodes.append(node("loud_high", "bq_highshelf", {"Freq": LOUD_HIGH_HZ, "Q": 0.7, "Gain": values["loud_high:Gain"]}))
     nodes.append(node("level", "linear", {"Mult": values["level:Mult"], "Add": 0.0}))
     links = [{"output": a["name"] + ":Out", "input": b["name"] + ":In"} for a, b in zip(nodes, nodes[1:])]
     chain = {
@@ -228,6 +281,10 @@ class FilterProcess:
         """The output the running filter plays into, or None if it is not running."""
         return self._saved().get("master") if self._pid() else None
 
+    def graph(self):
+        """Which filter graph the running filter has (None: one from before graphs were numbered)."""
+        return self._saved().get("graph")
+
     def start(self, master, text):
         self.stop()
         os.makedirs(os.path.dirname(self.conf), mode=0o700, exist_ok=True)
@@ -240,7 +297,7 @@ class FilterProcess:
             raise EqError("Could not start the equalizer: %s" % e)
         threading.Thread(target=child.wait, daemon=True).start()  # reap it when it exits
         with open(self.state, "w") as f:
-            json.dump({"pid": child.pid, "master": master}, f)
+            json.dump({"pid": child.pid, "master": master, "graph": GRAPH}, f)
 
     def stop(self):
         pid = self._pid()
@@ -299,7 +356,7 @@ class PipeWireEq:
         """True if the filter runs and is connected to the speakers."""
         try:
             master = self.find_master()
-            if self.process.master() != master:
+            if self.process.master() != master or self.process.graph() != GRAPH:
                 return False
             sinks, own = self._sinks(), self._own_stream()
             return SINK_NAME in sinks and master in sinks and own is not None and own["sink"] == sinks[master]["index"]
@@ -333,6 +390,31 @@ class PipeWireEq:
             if token.endswith("%") and token[:-1].isdigit():
                 return int(token[:-1]), "yes" in mute
         return None
+
+    def _db(self, sink):
+        """The sink's volume in dB (its first channel), or None."""
+        try:
+            out = self.run("pactl", "get-sink-volume", sink)
+        except EqError:
+            return None
+        words = out.replace(",", " ").split()
+        for i, word in enumerate(words[1:], 1):
+            if word == "dB":
+                try:
+                    return max(-100.0, float(words[i - 1]))  # "-inf" for 0%
+                except ValueError:
+                    return None
+        return None
+
+    def levels_db(self):
+        """(equalizer's volume, speakers' own volume) in dB, or None: how loud you are listening."""
+        if not self.is_active():
+            return None
+        try:
+            ours, theirs = self._db(SINK_NAME), self._db(self.find_master())
+        except EqError:
+            return None
+        return None if ours is None or theirs is None else (ours, theirs)
 
     def set_volume(self, percent):
         self.run("pactl", "set-sink-volume", self._output(), "%d%%" % max(0, min(100, percent)))
@@ -392,14 +474,14 @@ class PipeWireEq:
             except EqError:
                 pass  # the stream ended in the meantime
 
-    def apply(self, ui_gains, preamp=0.0, bass=0.0, rebuild=False):
+    def apply(self, ui_gains, preamp=0.0, bass=0.0, rebuild=False, loud=(0.0, 0.0), volume_db=0.0):
         """Turn the EQ on, or send new settings to the running filter."""
         try:
             master = self.find_master()
         except EqError:
             self.process.stop()  # nothing to play into: do not leave an idle filter behind
             raise
-        values = params(ui_gains, preamp, bass)
+        values = params(ui_gains, preamp, bass, loud, volume_db)
         if not rebuild and self.healthy():
             pairs = " ".join('"%s" %s' % item for item in values.items())
             self.run("pw-cli", "set-param", SINK_NAME, "Props", "{ params = [ %s ] }" % pairs)
@@ -467,13 +549,13 @@ class PipeWireEq:
 class NullEqService:
     """Does nothing; used in dry-run mode so a test build never touches the real audio setup."""
 
-    def start(self, enabled, gains, preamp=0.0, bass=0.0):
+    def start(self, enabled, gains, preamp=0.0, bass=0.0, loudness=False):
         pass
 
     def stop(self):
         pass
 
-    def set(self, enabled, gains, preamp=0.0, bass=0.0):
+    def set(self, enabled, gains, preamp=0.0, bass=0.0, loudness=False):
         pass
 
     def reconnect(self):
@@ -510,25 +592,46 @@ class EqService:
         self._restarts = []
         self._sid = None
         self._down = False
+        self._loudness = False
+        self._watcher = None  # `pactl subscribe`: wakes us when a volume changes
 
-    def start(self, enabled, gains, preamp=0.0, bass=0.0):
-        self.set(enabled, gains, preamp, bass)
+    def start(self, enabled, gains, preamp=0.0, bass=0.0, loudness=False):
+        self.set(enabled, gains, preamp, bass, loudness)
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+        threading.Thread(target=self._watch_volumes, daemon=True).start()
 
     def stop(self):
         self._quit.set()
         self._wake.set()
+        watcher = self._watcher
+        if watcher:
+            watcher.terminate()
         if self._thread:
             self._thread.join(timeout=3)
 
-    def set(self, enabled, gains, preamp=0.0, bass=0.0):
+    def set(self, enabled, gains, preamp=0.0, bass=0.0, loudness=False):
         with self._lock:
             if enabled and not self._want[0]:  # switched on by the user: a fresh start
                 self._tripped = False
                 self._restarts = []
             self._want = (bool(enabled), clamp_gains(gains), clamp_preamp(preamp), clamp_bass(bass))
+            self._loudness = bool(loudness)
         self._wake.set()
+
+    def _watch_volumes(self):
+        """Volume keys change the loudness boost right away, not at the next check."""
+        while not self._quit.is_set():
+            try:
+                self._watcher = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE,
+                                                 stderr=subprocess.DEVNULL, text=True)
+            except OSError:
+                return
+            for line in self._watcher.stdout:
+                if self._loudness and "'change' on sink #" in line:
+                    self._wake.set()
+            self._watcher.wait()
+            self._quit.wait(2.0)  # the audio server restarted: subscribe again
 
     def reconnect(self):
         """Manual: rebuild the filter now, even if it looks fine."""
@@ -543,12 +646,14 @@ class EqService:
             self._status = (ok, message)
             self.on_status(ok, message)
 
+    AWAY = ("The speakers are off, asleep or unplugged. The equalizer comes back by itself when they return; "
+            "until then your sound plays from another output.")
+
     @staticmethod
     def friendly(message):
         low = message.lower()
         if "not found" in low and "g560" in low:
-            return ("The G560's audio output is gone (cable, Bluetooth or power?). "
-                    "The equalizer comes back by itself when it returns.")
+            return EqService.AWAY
         if "connection" in low and ("fail" in low or "refused" in low or "terminated" in low):
             return "The audio server restarted. Reconnecting the equalizer\u2026"
         return message
@@ -575,9 +680,15 @@ class EqService:
         self._sid, self._down = sid, False
         if restarted and self._note_restart():
             return
-        if force or self._applied != (gains, preamp, bass) or not self.eq.healthy():
-            self.eq.apply(gains, preamp, bass, rebuild=force)
-            self._applied = (gains, preamp, bass)
+        loud, volume_db = (0.0, 0.0), 0.0
+        if self._loudness:
+            levels = self.eq.levels_db()
+            if levels:
+                loud, volume_db = loudness(sum(levels)), round(levels[0])
+        wanted = (gains, preamp, bass, loud, volume_db)
+        if force or self._applied != wanted or not self.eq.healthy():
+            self.eq.apply(gains, preamp, bass, rebuild=force, loud=loud, volume_db=volume_db)
+            self._applied = wanted
         self.eq.note_routed()
 
     def _run(self):

@@ -85,6 +85,32 @@ def run_engine(state, drive, seconds):
     return dev
 
 
+class AwayTests(unittest.TestCase):
+    def test_speakers_that_wake_up_get_their_lighting_back(self):
+        from g560_lights import device
+
+        class Sleepy(FakeSpeakers):
+            asleep = True
+
+            def open(self):
+                if self.asleep:
+                    raise device.NoDevice(device.AWAY)
+                super().open()
+
+        dev, statuses = Sleepy(), []
+        eng = engine.Engine(device=dev, on_status=lambda ok, m: statuses.append((ok, m)))
+        state = config.State(effect="static", zone_colors=[(1, 2, 3)] * 4)
+        eng.start(state)
+        time.sleep(0.5)
+        self.assertIn((False, device.AWAY), statuses)  # says so, calmly
+        self.assertEqual(dev.frames, [])
+        dev.asleep = False  # they wake up
+        time.sleep(engine.RETRY_SECONDS + 1.0)
+        eng.stop()
+        self.assertEqual(dev.frames[-1][1], [(1, 2, 3)] * 4)
+        self.assertEqual(statuses[-1], (True, ""))
+
+
 class EngineTests(unittest.TestCase):
     def test_software_frames_are_paced_even_when_the_ui_hammers_updates(self):
         state = config.State(effect="wave")

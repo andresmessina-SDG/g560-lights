@@ -58,6 +58,7 @@ class State:
     # The live values for the current effect are zone_colors / colors / sync above.
     palettes: dict = field(default_factory=dict)
     bass: float = 0.0  # dB of low-shelf boost, applied with the equalizer
+    eq_loudness: bool = True  # add back bass and treble the ear misses at low volume
     profiles: dict = field(default_factory=dict)  # name -> snapshot()
     startup: str = "rainbow"  # the look last saved to the speakers (one of STARTUP_LOOKS)
     startup_name: str = ""  # for "custom": which effect was saved
@@ -118,6 +119,7 @@ class State:
             "recent": [to_hex(c) for c in self.recent],
             "profiles": dict(self.profiles),
             "eq": {"enabled": self.eq_enabled, "gains": list(self.eq_gains), "preamp": self.eq_preamp, "bass": self.bass,
+                   "loudness": self.eq_loudness,
                    "profiles": {k: {"gains": list(v["gains"]), "preamp": v["preamp"]} for k, v in self.eq_profiles.items()}},
             "palettes": self._palettes_for_save(),
         }
@@ -166,6 +168,7 @@ class State:
         eq_data = data.get("eq")
         if isinstance(eq_data, dict):
             s.eq_enabled = bool(eq_data.get("enabled", False))
+            s.eq_loudness = bool(eq_data.get("loudness", s.eq_loudness))
             try:
                 gains = [max(-12.0, min(12.0, float(g))) for g in eq_data["gains"]]
                 if len(gains) == 10:

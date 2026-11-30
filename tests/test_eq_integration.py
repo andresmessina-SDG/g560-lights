@@ -91,6 +91,49 @@ class PipeWireIntegration(unittest.TestCase):
             self.assertAlmostEqual(d[f], -6, delta=0.7)
         self.assertEqual(self.eq.process._pid(), pid, "changes must not restart the filter")
 
+    def test_what_the_app_computes_is_what_the_filter_does(self):
+        """The drawn curve and the headroom come from eq.response: check it against the real filter."""
+        self.eq.apply([0.0] * 10)
+        subprocess.run(["pactl", "set-sink-volume", eq.SINK_NAME, "100%"], check=True)
+        flat = {f: level(f) for f in (40, 63, 150, 1000, 12000)}
+        for gains, bass in ((eq.PRESETS["Bass boost"], 0.0), ([0.0] * 10, 9.0), (eq.PRESETS["Rock"], 6.0)):
+            self.eq.apply(gains, bass=bass)
+            want = eq.response(gains, flat, bass)
+            for (f, before), w in zip(flat.items(), want):
+                got = level(f) - before - eq.master_gain(gains, bass=bass)
+                self.assertAlmostEqual(got, w, delta=0.2, msg="%s Hz, bass %s" % (f, bass))
+
+    def test_loudness_filters_do_what_the_maths_says(self):
+        self.eq.apply([0.0] * 10)
+        subprocess.run(["pactl", "set-sink-volume", eq.SINK_NAME, "100%"], check=True)
+        flat = {f: level(f) for f in (40, 1000, 14000)}
+        loud = (8.0, 3.0)
+        self.eq.apply([0.0] * 10, loud=loud, volume_db=-40.0)  # turned well down: no headroom needed
+        want = eq.response([0.0] * 10, flat, loud=loud)
+        self.assertEqual(eq.master_gain([0.0] * 10, loud=loud, volume_db=-40.0), 0.0)
+        for (f, before), w in zip(flat.items(), want):
+            self.assertAlmostEqual(level(f) - before, w, delta=0.2, msg="%s Hz" % f)
+
+    def test_the_volume_is_read_in_db(self):
+        self.eq.apply([0.0] * 10)
+        subprocess.run(["pactl", "set-sink-volume", eq.SINK_NAME, "50%"], check=True)
+        subprocess.run(["pactl", "set-sink-volume", SINK, "100%"], check=True)
+        ours, theirs = self.eq.levels_db()
+        self.assertAlmostEqual(ours, -18.06, delta=0.1)  # 50% is (0.5)^3 in amplitude
+        self.assertAlmostEqual(theirs, 0.0, delta=0.1)
+
+    def test_no_preset_goes_over_full_scale(self):
+        """At each preset's loudest frequency, a full-scale tone must not come out louder than it went in."""
+        self.eq.apply([0.0] * 10)
+        subprocess.run(["pactl", "set-sink-volume", eq.SINK_NAME, "100%"], check=True)
+        for name, gains in eq.PRESETS.items():
+            curve = eq.response(gains, eq.PEAK_FREQS)
+            f = round(eq.PEAK_FREQS[curve.index(max(curve))])
+            self.eq.apply([0.0] * 10)
+            before = level(f)
+            self.eq.apply(gains)
+            self.assertLessEqual(level(f) - before, 0.05, "%s at %d Hz" % (name, f))
+
     def test_many_random_changes_keep_one_healthy_filter(self):
         rnd = random.Random(3)
         self.eq.apply([0.0] * 10)

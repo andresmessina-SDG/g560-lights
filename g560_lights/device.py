@@ -55,6 +55,11 @@ class DeviceError(Exception):
     """The speakers could not be reached."""
 
 
+# Speakers that switch off or go to standby vanish from USB (and Bluetooth) at once, exactly like an
+# unplugged cable; there is no telling these apart, and all of them come back the same way.
+AWAY = "The speakers are off, asleep or unplugged. Your lighting comes back by itself when they return."
+
+
 class NoDevice(DeviceError):
     """No G560 is plugged in."""
 
@@ -133,7 +138,7 @@ class G560:
             return
         path = find_hidraw()
         if path is None:
-            raise NoDevice("No G560 speakers found. Is the USB cable plugged in?")
+            raise NoDevice(AWAY)
         try:
             self._fd = os.open(path, os.O_RDWR)
         except PermissionError:
@@ -202,7 +207,7 @@ class G560:
     def _fail_locked(self, error):
         self._close_locked()
         if error.errno in (errno.ENODEV, errno.EIO, errno.EPIPE, errno.EBADF):
-            raise NoDevice("The speakers were disconnected.")
+            raise NoDevice(AWAY)
         raise DeviceError("Write failed: %s" % error)
 
     def _answer_locked(self, index, function):
